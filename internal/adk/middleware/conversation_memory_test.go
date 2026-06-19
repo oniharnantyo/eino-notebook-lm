@@ -24,6 +24,8 @@ type mockConversationRepository struct {
 	findByIDFunc         func(ctx context.Context, id string) (*entities.Conversation, error)
 	saveFunc             func(ctx context.Context, conversation *entities.Conversation, messages []*entities.Message) error
 	getMessagesFunc      func(ctx context.Context, conversationID string, limit int, beforeSequence *int, isConversationHistory *bool) ([]*entities.Message, error)
+	getProjectionFunc    func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error)
+	updateSummaryFunc    func(ctx context.Context, conversationID string, summary string, throughSeq int) error
 }
 
 func (m *mockConversationRepository) Save(ctx context.Context, conversation *entities.Conversation, messages []*entities.Message) error {
@@ -36,6 +38,13 @@ func (m *mockConversationRepository) Save(ctx context.Context, conversation *ent
 func (m *mockConversationRepository) GetMessages(ctx context.Context, conversationID string, limit int, beforeSequence *int, isConversationHistory *bool) ([]*entities.Message, error) {
 	if m.getMessagesFunc != nil {
 		return m.getMessagesFunc(ctx, conversationID, limit, beforeSequence, isConversationHistory)
+	}
+	return nil, nil
+}
+
+func (m *mockConversationRepository) GetProjection(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+	if m.getProjectionFunc != nil {
+		return m.getProjectionFunc(ctx, conversationID, limit, beforeSequence)
 	}
 	return nil, nil
 }
@@ -66,6 +75,13 @@ func (m *mockConversationRepository) Exists(ctx context.Context, responseID stri
 	return false, nil
 }
 
+func (m *mockConversationRepository) UpdateSummary(ctx context.Context, conversationID string, summary string, throughSeq int) error {
+	if m.updateSummaryFunc != nil {
+		return m.updateSummaryFunc(ctx, conversationID, summary, throughSeq)
+	}
+	return nil
+}
+
 func (m *mockConversationRepository) List(ctx context.Context, filter repositories.ConversationFilter) ([]*entities.Conversation, int, error) {
 	return nil, 0, nil
 }
@@ -78,6 +94,8 @@ func TestBeforeAgent(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	ctx := context.Background()
@@ -99,13 +117,15 @@ func TestBeforeModelRewriteState(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	tests := []struct {
 		name              string
 		previousResponseID interface{}
 		mockConversation  *entities.Conversation
-		mockMessages      []*entities.Message
+		mockProjections   []*entities.MessageProjection
 		mockError         error
 		expectMessages    int
 		expectError       bool
@@ -114,7 +134,7 @@ func TestBeforeModelRewriteState(t *testing.T) {
 			name:              "No previous response ID",
 			previousResponseID: "",
 			mockConversation:  nil,
-			mockMessages:      nil,
+			mockProjections:   nil,
 			mockError:         nil,
 			expectMessages:    0,
 			expectError:       false,
@@ -123,7 +143,7 @@ func TestBeforeModelRewriteState(t *testing.T) {
 			name:              "Previous response ID not a string",
 			previousResponseID: 123,
 			mockConversation:  nil,
-			mockMessages:      nil,
+			mockProjections:   nil,
 			mockError:         nil,
 			expectMessages:    0,
 			expectError:       false,
@@ -134,23 +154,27 @@ func TestBeforeModelRewriteState(t *testing.T) {
 			mockConversation: &entities.Conversation{
 				ID: "conv-123",
 			},
-			mockMessages: []*entities.Message{
+			mockProjections: []*entities.MessageProjection{
 				{
-					Messages: []*entities.StoredMessage{{Role: "assistant", Content: "Hi there"}},
+					SequenceNum: 2,
+					Question:    "Hi",
+					Answer:      "Hi there",
 				},
 				{
-					Messages: []*entities.StoredMessage{{Role: "user", Content: "Hello"}},
+					SequenceNum: 1,
+					Question:    "Hello",
+					Answer:      "",
 				},
 			},
-			mockError:     nil,
-			expectMessages: 2,
-			expectError:    false,
+			mockError:      nil,
+			expectMessages: 3, // turn 1: user; turn 2: user, assistant
+			expectError:     false,
 		},
 		{
 			name:              "Load conversation returns nil",
 			previousResponseID: "resp-404",
 			mockConversation:  nil,
-			mockMessages:      nil,
+			mockProjections:   nil,
 			mockError:         nil,
 			expectMessages:    0,
 			expectError:       false,
@@ -159,7 +183,7 @@ func TestBeforeModelRewriteState(t *testing.T) {
 			name:              "Load conversation fails",
 			previousResponseID: "resp-error",
 			mockConversation:  nil,
-			mockMessages:      nil,
+			mockProjections:   nil,
 			mockError:         errors.New("database error"),
 			expectMessages:    0,
 			expectError:       false, // Should gracefully degrade
@@ -170,7 +194,7 @@ func TestBeforeModelRewriteState(t *testing.T) {
 			mockConversation: &entities.Conversation{
 				ID: "conv-empty",
 			},
-			mockMessages:  []*entities.Message{},
+			mockProjections: []*entities.MessageProjection{},
 			mockError:     nil,
 			expectMessages: 0,
 			expectError:    false,
@@ -183,8 +207,8 @@ func TestBeforeModelRewriteState(t *testing.T) {
 			repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
 				return tt.mockConversation, tt.mockError
 			}
-			repo.getMessagesFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int, isConversationHistory *bool) ([]*entities.Message, error) {
-				return tt.mockMessages, nil
+			repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+				return tt.mockProjections, nil
 			}
 
 			// Create context with previous_response_id
@@ -234,6 +258,8 @@ func TestAfterModelRewriteState(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	ctx := context.Background()
@@ -254,6 +280,8 @@ func TestWrapInvokableToolCall(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	t.Run("captures tool result in pending", func(t *testing.T) {
@@ -343,6 +371,8 @@ func TestWrapStreamableToolCall(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	ctx := context.Background()
@@ -369,6 +399,8 @@ func TestWrapEnhancedInvokableToolCall(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	ctx := context.Background()
@@ -395,6 +427,8 @@ func TestWrapEnhancedStreamableToolCall(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	ctx := context.Background()
@@ -421,6 +455,8 @@ func TestWrapModel(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	ctx := context.Background()
@@ -468,6 +504,8 @@ func TestExtractFinishReason(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	tests := []struct {
@@ -539,6 +577,8 @@ func TestExtractPromptTokens(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	tests := []struct {
@@ -618,6 +658,8 @@ func TestExtractCompletionTokens(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	tests := []struct {
@@ -697,6 +739,8 @@ func TestExtractTotalTokens(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	tests := []struct {
@@ -776,6 +820,8 @@ func TestExtractResponseText(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	tests := []struct {
@@ -985,6 +1031,8 @@ func TestBuildConversation(t *testing.T) {
 		conversationRepo: repo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 
 	t.Run("Build conversation with basic data", func(t *testing.T) {
@@ -1165,6 +1213,56 @@ func TestBuildConversation(t *testing.T) {
 		assert.NotNil(t, conversation)
 		assert.Len(t, messages, 0, "All messages should be filtered out when only system messages are present")
 	})
+
+		t.Run("Summary user messages are filtered during save", func(t *testing.T) {
+			ctx := context.Background()
+			ctx = context.WithValue(ctx, "notebook_id", "nb-123")
+			ctx = context.WithValue(ctx, "model", "gemini-pro")
+
+			summaryMsg := &schema.Message{
+				Role:    schema.User,
+				Content: "Summary of previous conversation",
+				Extra: map[string]any{
+					"_is_history": true,
+					"_is_summary": true,
+				},
+			}
+
+			inputMessages := []*schema.Message{
+				summaryMsg,
+				{Role: schema.User, Content: "Hello"},
+			}
+
+			outputMessages := []*schema.Message{
+				{Role: schema.Assistant, Content: "Hi there!"},
+			}
+
+			conversation, messages, err := middleware.buildConversation(ctx, &pendingConversation{
+				inputMessages:  inputMessages,
+				cycleMessages: outputMessages,
+				responseID:     "test-response-id",
+			})
+
+			require.NoError(t, err)
+			assert.NotNil(t, conversation)
+			assert.Len(t, messages, 1)
+			require.Len(t, messages[0].Messages, 2) // Only user + assistant, summary filtered out
+
+			// Verify message roles and content
+			roles := make([]string, len(messages[0].Messages))
+				contents := make([]string, 0, len(messages[0].Messages))
+				for _, msg := range messages[0].Messages {
+					roles = append(roles, msg.Role)
+					if str, ok := msg.Content.(string); ok {
+						contents = append(contents, str)
+					}
+				}
+			
+			assert.NotContains(t, roles, "summary", "Summary user messages should be filtered out")
+			assert.NotContains(t, contents, "Summary of previous conversation", "Summary content should be filtered out")
+			assert.Contains(t, roles, "user", "Regular user messages should be preserved")
+			assert.Contains(t, roles, "assistant", "Assistant messages should be preserved")
+		})
 
 	t.Run("Existing conversation skips input messages", func(t *testing.T) {
 		// Simulate an existing conversation by setting conversation_id in context
@@ -1551,3 +1649,160 @@ func TestExtractReasoningContent(t *testing.T) {
 		assert.Equal(t, "", msg.ReasoningContent)
 	})
 }
+// getSC is a helper to access structured content in tests
+func getSC(m *entities.StoredMessage) map[string]interface{} {
+    return m.Content.(map[string]interface{})
+}
+
+// TestBeforeModelRewriteState_ReadPath tests the Phase 3 Read Path Logic
+func TestBeforeModelRewriteState_ReadPath(t *testing.T) {
+	repo := &mockConversationRepository{}
+	log := logger.New(logger.LevelInfo, "text")
+	middleware := &conversationMemoryMiddleware{
+		conversationRepo: repo,
+		logger:           log,
+		saveTimeout:      10 * time.Second,
+		keepRecent:       2, // Set to 2 for easier sliding window testing
+	}
+
+	t.Run("Summary loading and sequence filter", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), "previous_response_id", "resp-1")
+		
+		summary := "This is a summary of turns 1 and 2."
+		summarySeq := 2
+		repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
+			return &entities.Conversation{
+				ID:                "conv-1",
+				Summary:           &summary,
+				SummaryThroughSeq: &summarySeq,
+			}, nil
+		}
+
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+			// Returns projections in DESC order
+			return []*entities.MessageProjection{
+				{SequenceNum: 4, Question: "Turn 4", Answer: "Ans 4"},
+				{SequenceNum: 3, Question: "Turn 3", Answer: "Ans 3"},
+				{SequenceNum: 2, Question: "Turn 2", Answer: "Ans 2"},
+				{SequenceNum: 1, Question: "Turn 1", Answer: "Ans 1"},
+			}, nil
+		}
+
+		state := &adk.ChatModelAgentState{Messages: []*schema.Message{}}
+		_, newState, err := middleware.BeforeModelRewriteState(ctx, state, nil)
+
+		assert.NoError(t, err)
+		// Should have: [Summary (User), Turn 3 (User), Ans 3 (Assistant), Turn 4 (User), Ans 4 (Assistant)]
+		require.Len(t, newState.Messages, 5)
+		assert.Equal(t, schema.User, newState.Messages[0].Role)
+		assert.Equal(t, summary, newState.Messages[0].Content)
+		assert.Equal(t, "Turn 3", newState.Messages[1].Content)
+		assert.Equal(t, "Ans 3", newState.Messages[2].Content)
+		assert.Equal(t, "Turn 4", newState.Messages[3].Content)
+		assert.Equal(t, "Ans 4", newState.Messages[4].Content)
+		
+		// Verify summary markers
+		assert.True(t, newState.Messages[0].Extra["_is_summary"].(bool))
+		assert.True(t, newState.Messages[0].Extra["_is_history"].(bool))
+	})
+
+	t.Run("Sliding window over replayed turns", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), "previous_response_id", "resp-2")
+		
+		repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
+			return &entities.Conversation{ID: "conv-2"}, nil
+		}
+
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+			// keepRecent is 2, so GetProjection should be called with limit=2
+			assert.Equal(t, 2, limit)
+			return []*entities.MessageProjection{
+				{SequenceNum: 4, Question: "Turn 4", Answer: "Ans 4"},
+				{SequenceNum: 3, Question: "Turn 3", Answer: "Ans 3"},
+			}, nil
+		}
+
+		state := &adk.ChatModelAgentState{Messages: []*schema.Message{}}
+		// middleware.keepRecent is 2
+		_, newState, err := middleware.BeforeModelRewriteState(ctx, state, nil)
+
+		assert.NoError(t, err)
+		// Should only have Turn 3 and Turn 4 (2 messages each = 4 total)
+		require.Len(t, newState.Messages, 4)
+		assert.Equal(t, "Turn 3", newState.Messages[0].Content)
+		assert.Equal(t, "Ans 3", newState.Messages[1].Content)
+		assert.Equal(t, "Turn 4", newState.Messages[2].Content)
+		assert.Equal(t, "Ans 4", newState.Messages[3].Content)
+	})
+
+	t.Run("Projection read handles stripped content", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), "previous_response_id", "resp-3")
+		
+		repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
+			return &entities.Conversation{ID: "conv-3"}, nil
+		}
+
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+			return []*entities.MessageProjection{
+				{
+					SequenceNum: 1,
+					Question:    "Hello",
+					Answer:      "How can I help you?",
+				},
+			}, nil
+		}
+
+		state := &adk.ChatModelAgentState{
+			Messages: []*schema.Message{
+				{
+					Role:    schema.Assistant,
+					Content: "Current turn",
+					ToolCalls: []schema.ToolCall{
+						{ID: "curr-call", Function: schema.FunctionCall{Name: "curr_tool"}},
+					},
+				},
+			},
+		}
+		_, newState, err := middleware.BeforeModelRewriteState(ctx, state, nil)
+
+		assert.NoError(t, err)
+		// History: [User: Hello, Assistant: How can I help you?]
+		// Current: [Assistant: Current turn]
+		require.Len(t, newState.Messages, 3)
+		
+		// Check history assistant message
+		histAssistant := newState.Messages[1]
+		assert.Equal(t, schema.Assistant, histAssistant.Role)
+		assert.Empty(t, histAssistant.ToolCalls, "History ToolCalls should not be present in projection")
+		assert.Empty(t, histAssistant.ReasoningContent, "History ReasoningContent should not be present in projection")
+		assert.True(t, histAssistant.Extra["_is_history"].(bool))
+
+		// Check current turn assistant message
+		currAssistant := newState.Messages[2]
+		assert.Equal(t, "Current turn", currAssistant.Content)
+		assert.Len(t, currAssistant.ToolCalls, 1, "Current turn ToolCalls should be preserved")
+		assert.Equal(t, "curr_tool", currAssistant.ToolCalls[0].Function.Name)
+	})
+
+	t.Run("Storage remains mutation-free", func(t *testing.T) {
+		saveCalled := false
+		repo.saveFunc = func(ctx context.Context, conversation *entities.Conversation, messages []*entities.Message) error {
+			saveCalled = true
+			return nil
+		}
+
+		ctx := context.WithValue(context.Background(), "previous_response_id", "resp-4")
+		repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
+			return &entities.Conversation{ID: "conv-4"}, nil
+		}
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+			return []*entities.MessageProjection{{SequenceNum: 1, Question: "test", Answer: "test"}}, nil
+		}
+
+		state := &adk.ChatModelAgentState{Messages: []*schema.Message{}}
+		middleware.BeforeModelRewriteState(ctx, state, nil)
+
+		assert.False(t, saveCalled, "Save should not be called during BeforeModelRewriteState")
+	})
+}
+

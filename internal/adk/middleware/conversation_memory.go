@@ -15,6 +15,7 @@ import (
 
 	"github.com/oniharnantyo/eino-notebook/internal/core/domain/entities"
 	"github.com/oniharnantyo/eino-notebook/internal/core/domain/repositories"
+	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/response/summary"
 	"github.com/oniharnantyo/eino-notebook/pkg/logger"
 	appuuid "github.com/oniharnantyo/eino-notebook/pkg/uuid"
 )
@@ -39,23 +40,37 @@ type conversationMemoryMiddleware struct {
 	conversationRepo repositories.ConversationRepository
 	logger           *logger.Logger
 	saveTimeout      time.Duration
+	keepRecent       int
+	summaryWorker    summary.SummaryWorker
 	mu               sync.Mutex
 	pendingSaves     map[string]*pendingConversation // key: request identifier
 }
 
 // NewConversationMemory creates a new conversation memory middleware.
 // Default save timeout is 10 seconds.
-func NewConversationMemory(conversationRepo repositories.ConversationRepository, log *logger.Logger) adk.ChatModelAgentMiddleware {
+func NewConversationMemory(conversationRepo repositories.ConversationRepository, log *logger.Logger, keepRecent int, summaryWorker summary.SummaryWorker) adk.ChatModelAgentMiddleware {
+	if keepRecent <= 0 {
+		keepRecent = 3 // Default safety net
+	}
 	return &conversationMemoryMiddleware{
 		conversationRepo: conversationRepo,
 		logger:           log,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       keepRecent,
+		summaryWorker:    summaryWorker,
 	}
 }
 
 // SetSaveTimeout sets the timeout for saving conversations.
 func (m *conversationMemoryMiddleware) SetSaveTimeout(timeout time.Duration) {
 	m.saveTimeout = timeout
+}
+
+// SetKeepRecent sets the number of recent turns to keep in the sliding window.
+func (m *conversationMemoryMiddleware) SetKeepRecent(keepRecent int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keepRecent = keepRecent
 }
 
 // BeforeAgent is called before each agent run.
@@ -92,38 +107,89 @@ func (m *conversationMemoryMiddleware) BeforeModelRewriteState(ctx context.Conte
 		return ctx, state, nil
 	}
 
-	// Load messages for the conversation
-	storedMessages, err := m.conversationRepo.GetMessages(ctx, conversation.ID, 100, nil, nil)
+	// Load summary when present
+	summaryThroughSeq := 0
+	var historyMessages []*schema.Message
+
+	if conversation.Summary != nil && *conversation.Summary != "" {
+		// Summary injected as USER message for semantic clarity:
+		// - Summaries represent "what was discussed" (context), not "how to behave" (instructions)
+		// - User messages are appropriate for historical context
+		// - System messages reserved for behavioral guidance
+		summaryMsg := schema.UserMessage(*conversation.Summary)
+		if summaryMsg.Extra == nil {
+			summaryMsg.Extra = make(map[string]any)
+		}
+		summaryMsg.Extra["_is_history"] = true
+		summaryMsg.Extra["_is_summary"] = true
+		historyMessages = append(historyMessages, summaryMsg)
+
+		if conversation.SummaryThroughSeq != nil {
+			summaryThroughSeq = *conversation.SummaryThroughSeq
+		}
+
+		m.logger.Debug("Loaded conversation summary",
+			"conversation_id", conversation.ID,
+			"summary_through_seq", summaryThroughSeq)
+	}
+
+	// Implement sliding window over replayed turns using KeepRecent as a safety net
+	m.mu.Lock()
+	keepRecent := m.keepRecent
+	m.mu.Unlock()
+	if keepRecent <= 0 {
+		keepRecent = 3
+	}
+
+	// Load projection for the conversation history
+	// GetProjection returns in DESC order
+	projections, err := m.conversationRepo.GetProjection(ctx, conversation.ID, keepRecent, nil)
 	if err != nil {
-		m.logger.Warn("Failed to load messages for conversation",
+		m.logger.Warn("Failed to load projection for conversation",
 			"conversation_id", conversation.ID,
 			"error", err)
 		return ctx, state, nil
 	}
 
-	// Inject messages into state (prepend loaded messages for proper conversation threading)
-	var messages []*schema.Message
-	for i := len(storedMessages) - 1; i >= 0; i-- { // Reverse if returned desc, but GetMessages has ORDER BY sequence_num DESC
-		for _, sm := range storedMessages[i].Messages {
-			if sm != nil {
-				msg := sm.ToEinoMessage()
-				if msg.Extra == nil {
-					msg.Extra = make(map[string]any)
+	// Reverse DESC to ASC for replaying in chronological order
+	for i, j := 0, len(projections)-1; i < j; i, j = i+1, j-1 {
+		projections[i], projections[j] = projections[j], projections[i]
+	}
+
+	// Filter out turns already covered by summary and construct messages
+	var turnsReplayed int
+	for _, p := range projections {
+		if p.SequenceNum > summaryThroughSeq {
+			if p.Question != "" {
+				userMsg := schema.UserMessage(p.Question)
+				if userMsg.Extra == nil {
+					userMsg.Extra = make(map[string]any)
 				}
-				msg.Extra["_is_history"] = true
-				messages = append(messages, msg)
+				userMsg.Extra["_is_history"] = true
+				historyMessages = append(historyMessages, userMsg)
 			}
+			if p.Answer != "" {
+				assistantMsg := schema.AssistantMessage(p.Answer, nil)
+				if assistantMsg.Extra == nil {
+					assistantMsg.Extra = make(map[string]any)
+				}
+				assistantMsg.Extra["_is_history"] = true
+				historyMessages = append(historyMessages, assistantMsg)
+			}
+			turnsReplayed++
 		}
 	}
-	state.Messages = append(messages, state.Messages...)
+
+	// Inject messages into state (prepend loaded messages for proper conversation threading)
+	state.Messages = append(historyMessages, state.Messages...)
 
 	// Store history message count for position-based filtering during save
-	// This is more reliable than relying on Extra field which gets lost during message cloning
-	ctx = context.WithValue(ctx, "history_message_count", len(messages))
+	ctx = context.WithValue(ctx, "history_message_count", len(historyMessages))
 
-	m.logger.Debug("Loaded conversation history",
+	m.logger.Debug("Loaded conversation history via projection",
 		"previous_response_id", previousResponseID,
-		"message_count", len(messages))
+		"message_count", len(historyMessages),
+		"turns_replayed", turnsReplayed)
 
 	return ctx, state, nil
 }
@@ -436,6 +502,32 @@ func (m *conversationMemoryMiddleware) doSave(ctx context.Context, pending *pend
 		return
 	}
 
+	// Trigger summarization if worker is available
+	if m.summaryWorker != nil && len(messages) > 0 {
+		// messages[0] is the turn we just saved, its SequenceNum is the current max
+		go m.summaryWorker.MaybeSummarize(detached, conversation.ID, messages[0].SequenceNum)
+	}
+
+	// Shard A: Add token-usage logging
+	if len(messages) > 0 {
+		msg := messages[0]
+		hasToolResult := false
+		for _, sm := range msg.Messages {
+			if sm != nil && sm.Role == string(schema.Tool) {
+				hasToolResult = true
+				break
+			}
+		}
+
+		m.logger.Info("Conversation turn completed",
+			"conversation_id", conversation.ID,
+			"response_id", msg.ResponseID,
+			"prompt_tokens", msg.PromptTokens,
+			"completion_tokens", msg.CompletionTokens,
+			"total_tokens", msg.TotalTokens,
+			"has_tool_results", hasToolResult)
+	}
+
 	m.logger.Debug("Saved conversation and messages",
 		"conversation_id", conversation.ID,
 		"message_count", len(messages))
@@ -525,6 +617,12 @@ func (m *conversationMemoryMiddleware) buildConversation(ctx context.Context, pe
 		if msg == nil || msg.Role == schema.System {
 			continue
 		}
+		// Skip summary messages (marked with _is_summary metadata) to prevent DB persistence
+		if msg.Extra != nil {
+			if isSummary, ok := msg.Extra["_is_summary"].(bool); ok && isSummary {
+				continue
+			}
+		}
 		storedMessages = append(storedMessages, entities.MessageToStoredContent(msg))
 	}
 
@@ -548,6 +646,18 @@ func (m *conversationMemoryMiddleware) buildConversation(ctx context.Context, pe
 		totalTokens = m.ExtractTotalTokens(lastOutputMsg)
 	}
 
+	// Extract question and answer for projection columns
+	var question, answer string
+	for _, m := range turnMessages {
+		if m.Role == schema.User && question == "" {
+			question = m.Content
+		}
+	}
+
+	if lastOutputMsg != nil {
+		answer = stripThinkTags(m.getAnswerOnlyContent(lastOutputMsg))
+	}
+
 	// Group all turn messages into a single entities.Message
 	message := entities.NewMessage(
 		conversation.ID,
@@ -555,6 +665,8 @@ func (m *conversationMemoryMiddleware) buildConversation(ctx context.Context, pe
 		pending.responseID,
 		previousResponseID,
 		storedMessages,
+		question,
+		answer,
 		modelName,
 		finishReason,
 		promptTokens,
@@ -563,6 +675,47 @@ func (m *conversationMemoryMiddleware) buildConversation(ctx context.Context, pe
 	)
 
 	return conversation, []*entities.Message{message}, nil
+}
+
+// stripThinkTags removes <think>...</think> blocks from text.
+func stripThinkTags(text string) string {
+	for {
+		start := strings.Index(text, "<think>")
+		if start == -1 {
+			break
+		}
+		end := strings.Index(text[start:], "</think>")
+		if end == -1 {
+			// Unclosed think tag, remove from start to end of string
+			text = text[:start]
+			break
+		}
+		// Remove <think>...</think>
+		text = text[:start] + text[start+end+8:]
+	}
+	return strings.TrimSpace(text)
+}
+
+// getAnswerOnlyContent extracts strictly text content from a message,
+// ignoring ReasoningContent to prevent reasoning leakage in projections.
+func (m *conversationMemoryMiddleware) getAnswerOnlyContent(msg *schema.Message) string {
+	if msg == nil {
+		return ""
+	}
+
+	// Handle multimodal content
+	if len(msg.AssistantGenMultiContent) > 0 {
+		var textParts []string
+		for _, part := range msg.AssistantGenMultiContent {
+			if part.Type == schema.ChatMessagePartTypeText && part.Text != "" {
+				textParts = append(textParts, part.Text)
+			}
+		}
+		return strings.Join(textParts, "\n")
+	}
+
+	// Handle simple text content - strictly ignore ReasoningContent
+	return msg.Content
 }
 
 // ExtractResponseText extracts the text content from a message.
