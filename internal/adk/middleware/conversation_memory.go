@@ -180,8 +180,26 @@ func (m *conversationMemoryMiddleware) BeforeModelRewriteState(ctx context.Conte
 		}
 	}
 
-	// Inject messages into state (prepend loaded messages for proper conversation threading)
-	state.Messages = append(historyMessages, state.Messages...)
+	// Inject messages into state with proper ordering:
+	// 1. System messages (agent prompts) - must stay first
+	// 2. Summary (user message with _is_summary)
+	// 3. Historical Q&A pairs (from projection)
+	// 4. Current user message
+	var systemMessages []*schema.Message
+	var otherMessages []*schema.Message
+	for _, msg := range state.Messages {
+		if msg.Role == schema.System {
+			systemMessages = append(systemMessages, msg)
+		} else {
+			otherMessages = append(otherMessages, msg)
+		}
+	}
+
+	// Build final ordered message list
+	finalMessages := systemMessages
+	finalMessages = append(finalMessages, historyMessages...)
+	finalMessages = append(finalMessages, otherMessages...)
+	state.Messages = finalMessages
 
 	// Store history message count for position-based filtering during save
 	ctx = context.WithValue(ctx, "history_message_count", len(historyMessages))
