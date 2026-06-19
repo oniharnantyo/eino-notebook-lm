@@ -502,11 +502,23 @@ func (m *conversationMemoryMiddleware) doSave(ctx context.Context, pending *pend
 		return
 	}
 
-	// Trigger summarization if worker is available
-	if m.summaryWorker != nil && len(messages) > 0 {
-		// messages[0] is the turn we just saved, its SequenceNum is the current max
-		go m.summaryWorker.MaybeSummarize(detached, conversation.ID, messages[0].SequenceNum)
-	}
+		// Trigger summarization if worker is available
+		if m.summaryWorker != nil && len(messages) > 0 {
+			// messages[0] is the turn we just saved, its SequenceNum is the current max
+			// Add Langfuse trace metadata to detached context for observability
+			summaryCtx := detached
+			summaryCtx = context.WithValue(summaryCtx, "conversation_id", conversation.ID)
+			if notebookID, ok := ctx.Value("notebook_id").(string); ok && notebookID != "" {
+				summaryCtx = context.WithValue(summaryCtx, "notebook_id", notebookID)
+			}
+			if userID, ok := ctx.Value("user_id").(string); ok && userID != "" {
+				summaryCtx = context.WithValue(summaryCtx, "user_id", userID)
+			}
+			if sessionID, ok := ctx.Value("session_id").(string); ok && sessionID != "" {
+				summaryCtx = context.WithValue(summaryCtx, "session_id", sessionID)
+			}
+			go m.summaryWorker.MaybeSummarize(summaryCtx, conversation.ID, messages[0].SequenceNum)
+		}
 
 	// Shard A: Add token-usage logging
 	if len(messages) > 0 {
