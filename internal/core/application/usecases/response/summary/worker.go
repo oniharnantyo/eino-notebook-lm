@@ -131,6 +131,27 @@ func (w *summaryWorker) MaybeSummarize(ctx context.Context, conversationID strin
 
 	promptMessages = append(promptMessages, messagesToSummarize...)
 
+	// Add Langfuse metadata to the system prompt message for tracing
+	// Langfuse extracts metadata from message Extra fields with specific keys
+	if len(promptMessages) > 0 {
+		if promptMessages[0].Extra == nil {
+			promptMessages[0].Extra = make(map[string]any)
+		}
+		// Set metadata keys that Langfuse callbacks recognize
+		if conversationID, ok := ctx.Value("conversation_id").(string); ok && conversationID != "" {
+			promptMessages[0].Extra["conversation_id"] = conversationID
+		}
+		if notebookID, ok := ctx.Value("notebook_id").(string); ok && notebookID != "" {
+			promptMessages[0].Extra["notebook_id"] = notebookID
+		}
+		if userID, ok := ctx.Value("user_id").(string); ok && userID != "" {
+			promptMessages[0].Extra["user_id"] = userID
+		}
+		if sessionID, ok := ctx.Value("session_id").(string); ok && sessionID != "" {
+			promptMessages[0].Extra["session_id"] = sessionID
+		}
+	}
+
 	// Call summarizer
 	resp, err := w.summarizer.Generate(ctx, promptMessages, model.WithMaxTokens(w.config.MaxOutputTokens))
 	if err != nil {
