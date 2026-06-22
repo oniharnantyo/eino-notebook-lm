@@ -24,7 +24,7 @@ type mockConversationRepository struct {
 	findByIDFunc         func(ctx context.Context, id string) (*entities.Conversation, error)
 	saveFunc             func(ctx context.Context, conversation *entities.Conversation, messages []*entities.Message) error
 	getMessagesFunc      func(ctx context.Context, conversationID string, limit int, beforeSequence *int, isConversationHistory *bool) ([]*entities.Message, error)
-	getProjectionFunc    func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error)
+	getProjectionFunc    func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error)
 	updateSummaryFunc    func(ctx context.Context, conversationID string, summary string, throughSeq int) error
 }
 
@@ -42,9 +42,9 @@ func (m *mockConversationRepository) GetMessages(ctx context.Context, conversati
 	return nil, nil
 }
 
-func (m *mockConversationRepository) GetProjection(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+func (m *mockConversationRepository) GetProjection(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
 	if m.getProjectionFunc != nil {
-		return m.getProjectionFunc(ctx, conversationID, limit, beforeSequence)
+		return m.getProjectionFunc(ctx, conversationID, limit, beforeSequence, afterSequence)
 	}
 	return nil, nil
 }
@@ -207,7 +207,7 @@ func TestBeforeModelRewriteState(t *testing.T) {
 			repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
 				return tt.mockConversation, tt.mockError
 			}
-			repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+			repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
 				return tt.mockProjections, nil
 			}
 
@@ -247,6 +247,67 @@ func TestBeforeModelRewriteState(t *testing.T) {
 				assert.Len(t, newState.Messages, 0)
 			}
 		})
+	}
+}
+
+// TestBeforeModelRewriteState_DedupesHistoryAcrossIterations is a regression
+// guard for the duplicate-summary bug. BeforeModelRewriteState runs before
+// every model call in the agent loop; if it does not strip the history it
+// injected on the previous call, the prior summary (and replayed turns) get
+// duplicated once per iteration — observed as a summary appearing N times
+// across N model calls in the Langfuse trace.
+func TestBeforeModelRewriteState_DedupesHistoryAcrossIterations(t *testing.T) {
+	summaryText := "prior conversation summary"
+	throughSeq := 4
+	repo := &mockConversationRepository{}
+	middleware := &conversationMemoryMiddleware{
+		conversationRepo: repo,
+		logger:           logger.New(logger.LevelInfo, "text"),
+		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
+	}
+	repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
+		return &entities.Conversation{
+			ID:                "conv-1",
+			Summary:           &summaryText,
+			SummaryThroughSeq: &throughSeq,
+		}, nil
+	}
+	// No turns beyond the summary, so historyMessages == [summary] only.
+	repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
+		return nil, nil
+	}
+
+	ctx := context.WithValue(context.Background(), "previous_response_id", "resp-1")
+
+	// Initial agent state: system prompt + current user question.
+	state := &adk.ChatModelAgentState{
+		Messages: []*schema.Message{
+			schema.SystemMessage("system prompt"),
+			schema.UserMessage("current question"),
+		},
+	}
+
+	countSummaries := func(msgs []*schema.Message) int {
+		n := 0
+		for _, m := range msgs {
+			if v, ok := m.Extra["_is_summary"].(bool); ok && v {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Simulate several model calls in the agent loop, appending an assistant
+	// turn between each — as the ADK runner does when accumulating the run.
+	for i := 0; i < 4; i++ {
+		_, state, _ = middleware.BeforeModelRewriteState(ctx, state, nil)
+		assert.Equal(t, 1, countSummaries(state.Messages),
+			"iteration %d: summary must appear exactly once, not accumulate", i)
+		// System prompt + summary + current question must remain stable.
+		assert.Equal(t, schema.System, state.Messages[0].Role)
+		state.Messages = append(state.Messages, schema.AssistantMessage("assistant turn", nil))
 	}
 }
 
@@ -1678,7 +1739,7 @@ func TestBeforeModelRewriteState_ReadPath(t *testing.T) {
 			}, nil
 		}
 
-		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
 			// Returns projections in DESC order
 			return []*entities.MessageProjection{
 				{SequenceNum: 4, Question: "Turn 4", Answer: "Ans 4"},
@@ -1706,6 +1767,43 @@ func TestBeforeModelRewriteState_ReadPath(t *testing.T) {
 		assert.True(t, newState.Messages[0].Extra["_is_history"].(bool))
 	})
 
+	t.Run("Replays all turns after summary, uncapped by keepRecent", func(t *testing.T) {
+		// With a summary present, the replay must load EVERY turn after it
+		// (limit <= 0), not just the last keepRecent — otherwise turns between
+		// the summary boundary and the keepRecent window are silently dropped.
+		ctx := context.WithValue(context.Background(), "previous_response_id", "resp-gap")
+
+		summary := "summary of old turns"
+		summarySeq := 2
+		repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
+			return &entities.Conversation{
+				ID:                "conv-gap",
+				Summary:           &summary,
+				SummaryThroughSeq: &summarySeq,
+			}, nil
+		}
+
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
+			assert.LessOrEqual(t, limit, 0, "summary replay must be uncapped (limit <= 0)")
+			if afterSequence != nil {
+				assert.Equal(t, 2, *afterSequence, "afterSequence must bound to summaryThroughSeq")
+			}
+			return []*entities.MessageProjection{
+				{SequenceNum: 5, Question: "q5", Answer: "a5"},
+				{SequenceNum: 4, Question: "q4", Answer: "a4"},
+				{SequenceNum: 3, Question: "q3", Answer: "a3"},
+			}, nil
+		}
+
+		state := &adk.ChatModelAgentState{Messages: []*schema.Message{}}
+		_, newState, err := middleware.BeforeModelRewriteState(ctx, state, nil)
+
+		assert.NoError(t, err)
+		// 1 summary + 3 turns (2 messages each) = 7. keepRecent is 2, so capping
+		// at keepRecent would yield far fewer — 7 proves the uncapped replay.
+		require.Len(t, newState.Messages, 7)
+	})
+
 	t.Run("Sliding window over replayed turns", func(t *testing.T) {
 		ctx := context.WithValue(context.Background(), "previous_response_id", "resp-2")
 		
@@ -1713,7 +1811,7 @@ func TestBeforeModelRewriteState_ReadPath(t *testing.T) {
 			return &entities.Conversation{ID: "conv-2"}, nil
 		}
 
-		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
 			// keepRecent is 2, so GetProjection should be called with limit=2
 			assert.Equal(t, 2, limit)
 			return []*entities.MessageProjection{
@@ -1742,7 +1840,7 @@ func TestBeforeModelRewriteState_ReadPath(t *testing.T) {
 			return &entities.Conversation{ID: "conv-3"}, nil
 		}
 
-		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
 			return []*entities.MessageProjection{
 				{
 					SequenceNum: 1,
@@ -1795,7 +1893,7 @@ func TestBeforeModelRewriteState_ReadPath(t *testing.T) {
 		repo.findByResponseIDFunc = func(ctx context.Context, responseID string) (*entities.Conversation, error) {
 			return &entities.Conversation{ID: "conv-4"}, nil
 		}
-		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int) ([]*entities.MessageProjection, error) {
+		repo.getProjectionFunc = func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
 			return []*entities.MessageProjection{{SequenceNum: 1, Question: "test", Answer: "test"}}, nil
 		}
 

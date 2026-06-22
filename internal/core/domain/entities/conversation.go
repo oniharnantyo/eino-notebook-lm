@@ -151,6 +151,8 @@ type Conversation struct {
 	NotebookID         *string           `json:"notebook_id,omitempty"` // Optional association with a notebook
 	Metadata           map[string]string `json:"metadata,omitempty"`
 	CreatedAt          int64             `json:"created_at"`
+	Summary            *string           `json:"summary,omitempty"`            // Precomputed summary of older conversation turns
+	SummaryThroughSeq  *int              `json:"summary_through_seq,omitempty"` // Highest sequence number the summary covers
 }
 
 // NewConversation creates a new conversation entry

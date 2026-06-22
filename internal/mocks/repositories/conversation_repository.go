@@ -162,74 +162,6 @@ func (_c *MockConversationRepository_Exists_Call) RunAndReturn(run func(ctx cont
 	return _c
 }
 
-// FindByResponseID provides a mock function for the type MockConversationRepository
-func (_mock *MockConversationRepository) FindByResponseID(ctx context.Context, responseID string) (*entities.Conversation, error) {
-	ret := _mock.Called(ctx, responseID)
-
-	if len(ret) == 0 {
-		panic("no return value specified for FindByResponseID")
-	}
-
-	var r0 *entities.Conversation
-	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (*entities.Conversation, error)); ok {
-		return returnFunc(ctx, responseID)
-	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) *entities.Conversation); ok {
-		r0 = returnFunc(ctx, responseID)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(*entities.Conversation)
-		}
-	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
-		r1 = returnFunc(ctx, responseID)
-	} else {
-		r1 = ret.Error(1)
-	}
-	return r0, r1
-}
-
-// MockConversationRepository_FindByResponseID_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'FindByResponseID'
-type MockConversationRepository_FindByResponseID_Call struct {
-	*mock.Call
-}
-
-// FindByResponseID is a helper method to define mock.On call
-//   - ctx context.Context
-//   - responseID string
-func (_e *MockConversationRepository_Expecter) FindByResponseID(ctx interface{}, responseID interface{}) *MockConversationRepository_FindByResponseID_Call {
-	return &MockConversationRepository_FindByResponseID_Call{Call: _e.mock.On("FindByResponseID", ctx, responseID)}
-}
-
-func (_c *MockConversationRepository_FindByResponseID_Call) Run(run func(ctx context.Context, responseID string)) *MockConversationRepository_FindByResponseID_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 context.Context
-		if args[0] != nil {
-			arg0 = args[0].(context.Context)
-		}
-		var arg1 string
-		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		run(
-			arg0,
-			arg1,
-		)
-	})
-	return _c
-}
-
-func (_c *MockConversationRepository_FindByResponseID_Call) Return(conversation *entities.Conversation, err error) *MockConversationRepository_FindByResponseID_Call {
-	_c.Call.Return(conversation, err)
-	return _c
-}
-
-func (_c *MockConversationRepository_FindByResponseID_Call) RunAndReturn(run func(ctx context.Context, responseID string) (*entities.Conversation, error)) *MockConversationRepository_FindByResponseID_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // FindByID provides a mock function for the type MockConversationRepository
 func (_mock *MockConversationRepository) FindByID(ctx context.Context, id string) (*entities.Conversation, error) {
 	ret := _mock.Called(ctx, id)
@@ -294,6 +226,74 @@ func (_c *MockConversationRepository_FindByID_Call) Return(conversation *entitie
 }
 
 func (_c *MockConversationRepository_FindByID_Call) RunAndReturn(run func(ctx context.Context, id string) (*entities.Conversation, error)) *MockConversationRepository_FindByID_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// FindByResponseID provides a mock function for the type MockConversationRepository
+func (_mock *MockConversationRepository) FindByResponseID(ctx context.Context, responseID string) (*entities.Conversation, error) {
+	ret := _mock.Called(ctx, responseID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for FindByResponseID")
+	}
+
+	var r0 *entities.Conversation
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (*entities.Conversation, error)); ok {
+		return returnFunc(ctx, responseID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) *entities.Conversation); ok {
+		r0 = returnFunc(ctx, responseID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*entities.Conversation)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, responseID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockConversationRepository_FindByResponseID_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'FindByResponseID'
+type MockConversationRepository_FindByResponseID_Call struct {
+	*mock.Call
+}
+
+// FindByResponseID is a helper method to define mock.On call
+//   - ctx context.Context
+//   - responseID string
+func (_e *MockConversationRepository_Expecter) FindByResponseID(ctx interface{}, responseID interface{}) *MockConversationRepository_FindByResponseID_Call {
+	return &MockConversationRepository_FindByResponseID_Call{Call: _e.mock.On("FindByResponseID", ctx, responseID)}
+}
+
+func (_c *MockConversationRepository_FindByResponseID_Call) Run(run func(ctx context.Context, responseID string)) *MockConversationRepository_FindByResponseID_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockConversationRepository_FindByResponseID_Call) Return(conversation *entities.Conversation, err error) *MockConversationRepository_FindByResponseID_Call {
+	_c.Call.Return(conversation, err)
+	return _c
+}
+
+func (_c *MockConversationRepository_FindByResponseID_Call) RunAndReturn(run func(ctx context.Context, responseID string) (*entities.Conversation, error)) *MockConversationRepository_FindByResponseID_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -450,6 +450,92 @@ func (_c *MockConversationRepository_GetMessages_Call) RunAndReturn(run func(ctx
 	return _c
 }
 
+// GetProjection provides a mock function for the type MockConversationRepository
+func (_mock *MockConversationRepository) GetProjection(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
+	ret := _mock.Called(ctx, conversationID, limit, beforeSequence, afterSequence)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetProjection")
+	}
+
+	var r0 []*entities.MessageProjection
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, *int, *int) ([]*entities.MessageProjection, error)); ok {
+		return returnFunc(ctx, conversationID, limit, beforeSequence, afterSequence)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, *int, *int) []*entities.MessageProjection); ok {
+		r0 = returnFunc(ctx, conversationID, limit, beforeSequence, afterSequence)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]*entities.MessageProjection)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, int, *int, *int) error); ok {
+		r1 = returnFunc(ctx, conversationID, limit, beforeSequence, afterSequence)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockConversationRepository_GetProjection_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetProjection'
+type MockConversationRepository_GetProjection_Call struct {
+	*mock.Call
+}
+
+// GetProjection is a helper method to define mock.On call
+//   - ctx context.Context
+//   - conversationID string
+//   - limit int
+//   - beforeSequence *int
+//   - afterSequence *int
+func (_e *MockConversationRepository_Expecter) GetProjection(ctx interface{}, conversationID interface{}, limit interface{}, beforeSequence interface{}, afterSequence interface{}) *MockConversationRepository_GetProjection_Call {
+	return &MockConversationRepository_GetProjection_Call{Call: _e.mock.On("GetProjection", ctx, conversationID, limit, beforeSequence, afterSequence)}
+}
+
+func (_c *MockConversationRepository_GetProjection_Call) Run(run func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int)) *MockConversationRepository_GetProjection_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 int
+		if args[2] != nil {
+			arg2 = args[2].(int)
+		}
+		var arg3 *int
+		if args[3] != nil {
+			arg3 = args[3].(*int)
+		}
+		var arg4 *int
+		if args[4] != nil {
+			arg4 = args[4].(*int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+		)
+	})
+	return _c
+}
+
+func (_c *MockConversationRepository_GetProjection_Call) Return(messageProjections []*entities.MessageProjection, err error) *MockConversationRepository_GetProjection_Call {
+	_c.Call.Return(messageProjections, err)
+	return _c
+}
+
+func (_c *MockConversationRepository_GetProjection_Call) RunAndReturn(run func(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error)) *MockConversationRepository_GetProjection_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // List provides a mock function for the type MockConversationRepository
 func (_mock *MockConversationRepository) List(ctx context.Context, filter repositories.ConversationFilter) ([]*entities.Conversation, int, error) {
 	ret := _mock.Called(ctx, filter)
@@ -583,6 +669,75 @@ func (_c *MockConversationRepository_Save_Call) Return(err error) *MockConversat
 }
 
 func (_c *MockConversationRepository_Save_Call) RunAndReturn(run func(ctx context.Context, conversation *entities.Conversation, messages []*entities.Message) error) *MockConversationRepository_Save_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateSummary provides a mock function for the type MockConversationRepository
+func (_mock *MockConversationRepository) UpdateSummary(ctx context.Context, conversationID string, summary string, throughSeq int) error {
+	ret := _mock.Called(ctx, conversationID, summary, throughSeq)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateSummary")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int) error); ok {
+		r0 = returnFunc(ctx, conversationID, summary, throughSeq)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockConversationRepository_UpdateSummary_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateSummary'
+type MockConversationRepository_UpdateSummary_Call struct {
+	*mock.Call
+}
+
+// UpdateSummary is a helper method to define mock.On call
+//   - ctx context.Context
+//   - conversationID string
+//   - summary string
+//   - throughSeq int
+func (_e *MockConversationRepository_Expecter) UpdateSummary(ctx interface{}, conversationID interface{}, summary interface{}, throughSeq interface{}) *MockConversationRepository_UpdateSummary_Call {
+	return &MockConversationRepository_UpdateSummary_Call{Call: _e.mock.On("UpdateSummary", ctx, conversationID, summary, throughSeq)}
+}
+
+func (_c *MockConversationRepository_UpdateSummary_Call) Run(run func(ctx context.Context, conversationID string, summary string, throughSeq int)) *MockConversationRepository_UpdateSummary_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 int
+		if args[3] != nil {
+			arg3 = args[3].(int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *MockConversationRepository_UpdateSummary_Call) Return(err error) *MockConversationRepository_UpdateSummary_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockConversationRepository_UpdateSummary_Call) RunAndReturn(run func(ctx context.Context, conversationID string, summary string, throughSeq int) error) *MockConversationRepository_UpdateSummary_Call {
 	_c.Call.Return(run)
 	return _c
 }

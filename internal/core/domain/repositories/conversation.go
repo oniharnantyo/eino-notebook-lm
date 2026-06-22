@@ -15,6 +15,14 @@ type ConversationRepository interface {
 	// GetMessages retrieves messages for a conversation with pagination and optional chronological order
 	GetMessages(ctx context.Context, conversationID string, limit int, beforeSequence *int, isConversationHistory *bool) ([]*entities.Message, error)
 
+	// GetProjection retrieves a simplified projection (Question, Answer) for a conversation's history.
+	// Returns at most `limit` rows (limit <= 0 means no cap — return every match), ordered by
+	// sequence_num DESC. `beforeSequence` and `afterSequence` are optional exclusive bounds
+	// (sequence_num < beforeSequence, sequence_num > afterSequence); pass nil to leave a bound open.
+	// Together they select a contiguous range — used by the summary worker to load only the turns
+	// added since the last summary, and the memory middleware to replay all turns after the summary.
+	GetProjection(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error)
+
 	// GetLatestConversationID retrieves the ID of the latest conversation for a notebook
 	GetLatestConversationID(ctx context.Context, notebookID string) (string, error)
 
@@ -29,6 +37,9 @@ type ConversationRepository interface {
 
 	// Exists checks if a conversation exists for a response ID
 	Exists(ctx context.Context, responseID string) (bool, error)
+
+	// UpdateSummary updates the precomputed summary for a conversation
+	UpdateSummary(ctx context.Context, conversationID string, summary string, throughSeq int) error
 
 	// List retrieves conversations with pagination and optional filters
 	List(ctx context.Context, filter ConversationFilter) ([]*entities.Conversation, int, error)

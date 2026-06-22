@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/dtos"
-	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/response/history"
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/response/stages"
 	"github.com/oniharnantyo/eino-notebook/internal/mocks/models"
 	"github.com/oniharnantyo/eino-notebook/internal/mocks/repositories"
@@ -48,18 +47,13 @@ func TestResponseUseCase_Stream_StreamingFlow(t *testing.T) {
 
 	nbRepo.On("Exists", ctx, notebookID).Return(true, nil)
 
-	historyConfig := &history.HistoryConfig{MaxMessages: 10}
-
 	testChunks := []string{"Hello", " world", "!"}
 	expectedText := "Hello world!"
 
 	pr, pw := schema.Pipe[*schema.Message](10)
 
 	mockAgent := new(mockAgentStage)
-	mockHistory := new(mockHistoryStage)
 
-	mockHistory.On("Execute", mock.Anything, mock.Anything).Return(stages.HistoryOutput{}, nil)
-	mockHistory.On("Save", mock.Anything, mock.Anything).Return(nil).Maybe()
 	mockAgent.On("Execute", mock.Anything, mock.Anything, mock.Anything).Return(stages.GenerationOutput{Stream: pr}, nil)
 
 	uc := &responseUseCase{
@@ -69,8 +63,7 @@ func TestResponseUseCase_Stream_StreamingFlow(t *testing.T) {
 		embedder:         emb,
 		chatModel:        cm,
 		defaultModel:     "test-model",
-		historyManager:   history.NewHistoryManager(historyConfig),
-		pipeline:         NewResponsePipeline(mockAgent, mockHistory),
+		pipeline:         NewResponsePipeline(mockAgent),
 	}
 
 	req := &dtos.ResponseRequest{
@@ -111,7 +104,6 @@ func TestResponseUseCase_Stream_StreamingFlow(t *testing.T) {
 	streamReader.Close()
 
 	nbRepo.AssertExpectations(t)
-	mockHistory.AssertExpectations(t)
 	mockAgent.AssertExpectations(t)
 }
 
@@ -128,17 +120,12 @@ func TestResponseUseCase_Stream_WithToolCalls(t *testing.T) {
 
 	nbRepo.On("Exists", ctx, notebookID).Return(true, nil)
 
-	historyConfig := &history.HistoryConfig{MaxMessages: 10}
-
 	testChunks := []string{"Searching", " for", " relevant", " documents", "..."}
 
 	pr, pw := schema.Pipe[*schema.Message](10)
 
 	mockAgent := new(mockAgentStage)
-	mockHistory := new(mockHistoryStage)
 
-	mockHistory.On("Execute", mock.Anything, mock.Anything).Return(stages.HistoryOutput{}, nil)
-	mockHistory.On("Save", mock.Anything, mock.Anything).Return(nil).Maybe()
 	mockAgent.On("Execute", mock.Anything, mock.Anything, mock.Anything).Return(stages.GenerationOutput{Stream: pr}, nil)
 
 	uc := &responseUseCase{
@@ -148,8 +135,7 @@ func TestResponseUseCase_Stream_WithToolCalls(t *testing.T) {
 		embedder:         emb,
 		chatModel:        cm,
 		defaultModel:     "test-model",
-		historyManager:   history.NewHistoryManager(historyConfig),
-		pipeline:         NewResponsePipeline(mockAgent, mockHistory),
+		pipeline:         NewResponsePipeline(mockAgent),
 	}
 
 	req := &dtos.ResponseRequest{
@@ -195,7 +181,6 @@ func TestResponseUseCase_Stream_WithToolCalls(t *testing.T) {
 	streamReader.Close()
 
 	nbRepo.AssertExpectations(t)
-	mockHistory.AssertExpectations(t)
 	mockAgent.AssertExpectations(t)
 }
 

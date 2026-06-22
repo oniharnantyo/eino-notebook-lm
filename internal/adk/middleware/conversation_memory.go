@@ -133,7 +133,11 @@ func (m *conversationMemoryMiddleware) BeforeModelRewriteState(ctx context.Conte
 			"summary_through_seq", summaryThroughSeq)
 	}
 
-	// Implement sliding window over replayed turns using KeepRecent as a safety net
+	// Load the turns to replay verbatim. With a summary present, replay EVERY
+	// turn after it (the summary worker leaves a bounded keepRecent margin, so
+	// this is gap-free even when summarization lags); load with no cap (limit<=0).
+	// With no summary yet (short or summary-disabled conversations), fall back to
+	// a keepRecent cap as a safety net.
 	m.mu.Lock()
 	keepRecent := m.keepRecent
 	m.mu.Unlock()
@@ -141,9 +145,13 @@ func (m *conversationMemoryMiddleware) BeforeModelRewriteState(ctx context.Conte
 		keepRecent = 3
 	}
 
-	// Load projection for the conversation history
 	// GetProjection returns in DESC order
-	projections, err := m.conversationRepo.GetProjection(ctx, conversation.ID, keepRecent, nil)
+	var projections []*entities.MessageProjection
+	if summaryThroughSeq > 0 {
+		projections, err = m.conversationRepo.GetProjection(ctx, conversation.ID, 0, nil, &summaryThroughSeq)
+	} else {
+		projections, err = m.conversationRepo.GetProjection(ctx, conversation.ID, keepRecent, nil, nil)
+	}
 	if err != nil {
 		m.logger.Warn("Failed to load projection for conversation",
 			"conversation_id", conversation.ID,
@@ -190,9 +198,16 @@ func (m *conversationMemoryMiddleware) BeforeModelRewriteState(ctx context.Conte
 	for _, msg := range state.Messages {
 		if msg.Role == schema.System {
 			systemMessages = append(systemMessages, msg)
-		} else {
-			otherMessages = append(otherMessages, msg)
+			continue
 		}
+		// Drop history injected on a prior model call (prior summary or replayed
+		// turns). This hook runs before every model invocation and rebuilds
+		// historyMessages fresh below; carrying the stale injected copies over
+		// would duplicate the summary/turns once per agent iteration.
+		if isHistory, ok := msg.Extra["_is_history"].(bool); ok && isHistory {
+			continue
+		}
+		otherMessages = append(otherMessages, msg)
 	}
 
 	// Build final ordered message list

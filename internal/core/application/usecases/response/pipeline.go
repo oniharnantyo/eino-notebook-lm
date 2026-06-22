@@ -14,26 +14,19 @@ type AgentStage interface {
 	Execute(ctx context.Context, input *schema.Message, sourceIDs []uuid.UUID) (stages.GenerationOutput, error)
 }
 
-type HistoryStage interface {
-	Execute(ctx context.Context, input stages.HistoryInput) (stages.HistoryOutput, error)
-}
-
 type ResponsePipeline struct {
-	agentStage   AgentStage
-	historyStage HistoryStage
+	agentStage AgentStage
 }
 
 func NewResponsePipeline(
 	agentStage AgentStage,
-	historyStage HistoryStage,
 ) *ResponsePipeline {
 	return &ResponsePipeline{
-		agentStage:   agentStage,
-		historyStage: historyStage,
+		agentStage: agentStage,
 	}
 }
 
-func (p *ResponsePipeline) Execute(ctx context.Context, req *dtos.ResponseRequest, systemPrompt, modelName string) (stages.GenerationOutput, []*schema.Message, error) {
+func (p *ResponsePipeline) Execute(ctx context.Context, req *dtos.ResponseRequest, systemPrompt, modelName string) (stages.GenerationOutput, error) {
 	var userInput string
 	if req.Input != nil {
 		if str, ok := req.Input.(string); ok {
@@ -43,25 +36,11 @@ func (p *ResponsePipeline) Execute(ctx context.Context, req *dtos.ResponseReques
 		}
 	}
 
-	notebookID := ""
-	if req.NotebookID != nil {
-		notebookID = *req.NotebookID
-	}
-
-	histInput := stages.HistoryInput{
-		NotebookID:         notebookID,
-		PreviousResponseID: req.PreviousResponseID,
-	}
-	histOut, err := p.historyStage.Execute(ctx, histInput)
-	if err != nil {
-		return stages.GenerationOutput{}, nil, fmt.Errorf("history stage failed: %w", err)
-	}
-
 	sourceUUIDs := make([]uuid.UUID, 0, len(req.SourceIDs))
 	for _, idStr := range req.SourceIDs {
 		id, err := uuid.Parse(idStr)
 		if err != nil {
-			return stages.GenerationOutput{}, nil, fmt.Errorf("invalid source ID in pipeline: %s", idStr)
+			return stages.GenerationOutput{}, fmt.Errorf("invalid source ID in pipeline: %s", idStr)
 		}
 		sourceUUIDs = append(sourceUUIDs, id)
 	}
@@ -69,8 +48,8 @@ func (p *ResponsePipeline) Execute(ctx context.Context, req *dtos.ResponseReques
 	msg := &schema.Message{Role: schema.User, Content: userInput}
 	out, err := p.agentStage.Execute(ctx, msg, sourceUUIDs)
 	if err != nil {
-		return stages.GenerationOutput{}, nil, fmt.Errorf("agent stage failed: %w", err)
+		return stages.GenerationOutput{}, fmt.Errorf("agent stage failed: %w", err)
 	}
 
-	return out, histOut.Messages, nil
+	return out, nil
 }

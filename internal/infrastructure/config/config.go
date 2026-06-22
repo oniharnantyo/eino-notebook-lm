@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ type Config struct {
 	OpenAI    OpenAIConfig
 	Chat      ChatConfig
 	Embedding EmbeddingConfig
+	Summary   SummaryConfig
 	Model     ModelConfig
 	Log       LogConfig
 	Cache     CacheConfig
@@ -54,6 +56,20 @@ type EmbeddingConfig struct {
 	BaseURL        string        `mapstructure:"base_url"`
 	PromptTemplate string        `mapstructure:"prompt_template"`
 	Timeout        time.Duration `mapstructure:"timeout"`
+}
+
+// SummaryConfig holds summarization model configuration for context window management
+type SummaryConfig struct {
+	Enabled         bool          `mapstructure:"enabled"`
+	Provider        string        `mapstructure:"provider" validate:"required_with=Enabled"`
+	Model           string        `mapstructure:"model" validate:"required_with=Enabled"`
+	APIKey          string        `mapstructure:"api_key"`
+	BaseURL         string        `mapstructure:"base_url"`
+	Timeout         time.Duration `mapstructure:"timeout"`
+	MinSeq          int           `mapstructure:"min_seq"`
+	BatchSize       int           `mapstructure:"batch_size"`
+	KeepRecent      int           `mapstructure:"keep_recent"`
+	MaxOutputTokens int           `mapstructure:"max_output_tokens"`
 }
 
 // ServerConfig holds server configuration
@@ -209,6 +225,18 @@ func Load() (*Config, error) {
 	viper.BindEnv("embedding.prompt_template", "EMBEDDING_PROMPT_TEMPLATE")
 	viper.BindEnv("embedding.timeout", "EMBEDDING_TIMEOUT")
 
+	// Summary bindings
+	viper.BindEnv("summary.enabled", "SUMMARY_ENABLED")
+	viper.BindEnv("summary.provider", "SUMMARY_PROVIDER")
+	viper.BindEnv("summary.model", "SUMMARY_MODEL")
+	viper.BindEnv("summary.api_key", "SUMMARY_API_KEY")
+	viper.BindEnv("summary.base_url", "SUMMARY_BASE_URL")
+	viper.BindEnv("summary.timeout", "SUMMARY_TIMEOUT")
+	viper.BindEnv("summary.min_seq", "SUMMARY_MIN_SEQ")
+	viper.BindEnv("summary.batch_size", "SUMMARY_BATCH_SIZE")
+	viper.BindEnv("summary.keep_recent", "SUMMARY_KEEP_RECENT")
+	viper.BindEnv("summary.max_output_tokens", "SUMMARY_MAX_OUTPUT_TOKENS")
+
 	// Set defaults
 	setDefaults()
 
@@ -277,6 +305,14 @@ func setDefaults() {
 	viper.SetDefault("s3.access_key", "minioadmin")
 	viper.SetDefault("s3.secret_key", "minioadmin")
 	viper.SetDefault("s3.bucket", "eino-notebook")
+
+	// Summary defaults
+	viper.SetDefault("summary.enabled", false)
+	viper.SetDefault("summary.timeout", 30*time.Second)
+	viper.SetDefault("summary.min_seq", 10)
+	viper.SetDefault("summary.batch_size", 5)
+	viper.SetDefault("summary.keep_recent", 3)
+	viper.SetDefault("summary.max_output_tokens", 500)
 }
 
 // GetServerAddress returns the server address
@@ -287,6 +323,37 @@ func (c *ServerConfig) GetServerAddress() string {
 // Validate validates the configuration and returns an error if any required field is missing
 func (c *Config) Validate() error {
 	validate := validator.New(validator.WithRequiredStructEnabled())
+
+	// Register custom validation for required_with (field required when another field is true)
+	validate.RegisterValidation("required_with", func(fl validator.FieldLevel) bool {
+		// Get the parent struct
+		field := fl.Field()
+		parent := fl.Parent()
+
+		// Get the parameter field name (e.g., "Enabled")
+		param := fl.Param()
+
+		// Find the parameter field in the parent struct
+		paramField := parent.FieldByName(param)
+		if !paramField.IsValid() {
+			return false
+		}
+
+		// If the parameter field is true, the current field must be non-zero
+		if paramField.Bool() {
+			switch field.Kind() {
+			case reflect.String:
+				return field.String() != ""
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				return field.Int() > 0
+			default:
+				return !field.IsZero()
+			}
+		}
+
+		return true
+	})
+
 	if err := validate.Struct(c); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}

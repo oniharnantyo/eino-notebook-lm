@@ -6,16 +6,31 @@ import (
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	langfusecallback "github.com/cloudwego/eino-ext/callbacks/langfuse"
 	"github.com/oniharnantyo/eino-notebook/internal/core/domain/repositories"
 	"github.com/oniharnantyo/eino-notebook/pkg/logger"
 )
+
+// summarySystemPrompt is the system instruction sent to the summarizer model.
+//
+// It is intentionally hard-coded rather than configurable: the summarization
+// contract (concise, fact-preserving, integrates a prior summary when present)
+// is an internal implementation detail, not a per-deployment setting. Exposing
+// it via SUMMARY_PROMPT_TEMPLATE previously caused a literal "default" to be
+// sent as the system prompt when that value was copied from the embedding
+// config (where "default" is a sentinel resolved by a template registry).
+const summarySystemPrompt = `Summarize the following conversation history concisely while retaining all key facts, decisions, and context. If a prior summary is provided, integrate it into the new summary.`
 
 // SummaryWorkerConfig holds configuration for the summary worker.
 type SummaryWorkerConfig struct {
 	MinSeq          int
 	BatchSize       int
 	MaxOutputTokens int
-	PromptTemplate  string
+	// KeepRecent is the number of most recent turns to leave un-summarized so the
+	// memory middleware can replay them verbatim. The worker only condenses turns
+	// up to (throughSeq - KeepRecent). With KeepRecent=0 (default), the worker
+	// summarizes the full conversation up to throughSeq — the previous behavior.
+	KeepRecent int
 }
 
 // SummaryWorker handles asynchronous conversation summarization.
@@ -71,19 +86,34 @@ func (w *summaryWorker) MaybeSummarize(ctx context.Context, conversationID strin
 		currentSummaryThroughSeq = *conversation.SummaryThroughSeq
 	}
 
-	// Batch check: only summarize if we have at least BatchSize new messages
-	if throughSeq-currentSummaryThroughSeq < w.config.BatchSize {
+	// Leave the most recent KeepRecent turns un-summarized so the memory
+	// middleware can replay them verbatim (see conversation_memory). Only condense
+	// turns up to summarizeThroughSeq; the window (summarizeThroughSeq, throughSeq]
+	// is what gets replayed. With KeepRecent=0, summarizeThroughSeq == throughSeq.
+	summarizeThroughSeq := throughSeq - w.config.KeepRecent
+	if summarizeThroughSeq < 0 {
+		summarizeThroughSeq = 0
+	}
+
+	// Batch check: only summarize if there are at least BatchSize turns to condense
+	// beyond what's already summarized.
+	if summarizeThroughSeq-currentSummaryThroughSeq < w.config.BatchSize {
 		return
 	}
 
 	w.logger.Info("Triggering conversation summarization",
 		"conversation_id", conversationID,
 		"current_seq", throughSeq,
+		"summarize_through_seq", summarizeThroughSeq,
 		"last_summary_seq", currentSummaryThroughSeq)
 
-	// Load projections for all turns up to throughSeq
-	beforeSeq := throughSeq + 1
-	projections, err := w.conversationRepo.GetProjection(ctx, conversationID, throughSeq, &beforeSeq)
+	// Load only the turns in (currentSummaryThroughSeq, summarizeThroughSeq].
+	// The prior summary already captures everything up to currentSummaryThroughSeq,
+	// so re-feeding those turns would duplicate work and bloat the summarizer's
+	// input unboundedly as the conversation grows.
+	newTurns := summarizeThroughSeq - currentSummaryThroughSeq
+	beforeSeq := summarizeThroughSeq + 1
+	projections, err := w.conversationRepo.GetProjection(ctx, conversationID, newTurns, &beforeSeq, &currentSummaryThroughSeq)
 	if err != nil {
 		w.logger.Error("Failed to load projections for summarization", "conversation_id", conversationID, "error", err)
 		return
@@ -108,16 +138,11 @@ func (w *summaryWorker) MaybeSummarize(ctx context.Context, conversationID strin
 		return
 	}
 
-	// Prepare prompt for summarization
-	// We include the prior summary if it exists
+	// Build the summarization prompt: system instruction, optional prior
+	// summary, then the turns to summarize.
 	var promptMessages []*schema.Message
-	promptTemplate := w.config.PromptTemplate
-	if promptTemplate == "" {
-		promptTemplate = "Summarize the following conversation history concisely while retaining all key facts, decisions, and context. If a prior summary is provided, integrate it into the new summary."
-	}
+	promptMessages = append(promptMessages, schema.SystemMessage(summarySystemPrompt))
 
-	promptMessages = append(promptMessages, schema.SystemMessage(promptTemplate))
-	
 	if conversation.Summary != nil && *conversation.Summary != "" {
 			// Prior summary as USER message for consistency with new approach
 			priorSummaryMsg := schema.UserMessage(fmt.Sprintf("PRIOR SUMMARY: %s", *conversation.Summary))
@@ -131,29 +156,15 @@ func (w *summaryWorker) MaybeSummarize(ctx context.Context, conversationID strin
 
 	promptMessages = append(promptMessages, messagesToSummarize...)
 
-	// Add Langfuse metadata to the system prompt message for tracing
-	// Langfuse extracts metadata from message Extra fields with specific keys
-	if len(promptMessages) > 0 {
-		if promptMessages[0].Extra == nil {
-			promptMessages[0].Extra = make(map[string]any)
-		}
-		// Set metadata keys that Langfuse callbacks recognize
-		if conversationID, ok := ctx.Value("conversation_id").(string); ok && conversationID != "" {
-			promptMessages[0].Extra["conversation_id"] = conversationID
-		}
-		if notebookID, ok := ctx.Value("notebook_id").(string); ok && notebookID != "" {
-			promptMessages[0].Extra["notebook_id"] = notebookID
-		}
-		if userID, ok := ctx.Value("user_id").(string); ok && userID != "" {
-			promptMessages[0].Extra["user_id"] = userID
-		}
-		if sessionID, ok := ctx.Value("session_id").(string); ok && sessionID != "" {
-			promptMessages[0].Extra["session_id"] = sessionID
-		}
-	}
+	// Attach Langfuse trace metadata through the context. The Eino Langfuse
+	// callback handler reads trace attributes (name, session, user, metadata)
+	// from langfuseTraceOptionKey on the context — NOT from message.Extra — so
+	// this is the only way the summary generation shows up as an attributed,
+	// session-grouped trace instead of an orphan.
+	traceCtx := w.buildTraceContext(ctx, conversationID)
 
 	// Call summarizer
-	resp, err := w.summarizer.Generate(ctx, promptMessages, model.WithMaxTokens(w.config.MaxOutputTokens))
+	resp, err := w.summarizer.Generate(traceCtx, promptMessages, model.WithMaxTokens(w.config.MaxOutputTokens))
 	if err != nil {
 		w.logger.Error("Failed to generate conversation summary", "conversation_id", conversationID, "error", err)
 		return
@@ -164,8 +175,10 @@ func (w *summaryWorker) MaybeSummarize(ctx context.Context, conversationID strin
 		return
 	}
 
-	// Update summary in repository
-	err = w.conversationRepo.UpdateSummary(ctx, conversationID, resp.Content, throughSeq)
+	// Update summary in repository. Persist summarizeThroughSeq (not throughSeq):
+	// the window (summarizeThroughSeq, throughSeq] is intentionally left for the
+	// memory middleware to replay verbatim.
+	err = w.conversationRepo.UpdateSummary(ctx, conversationID, resp.Content, summarizeThroughSeq)
 	if err != nil {
 		w.logger.Error("Failed to update conversation summary in repository", "conversation_id", conversationID, "error", err)
 		return
@@ -173,5 +186,38 @@ func (w *summaryWorker) MaybeSummarize(ctx context.Context, conversationID strin
 
 	w.logger.Info("Successfully updated conversation summary",
 		"conversation_id", conversationID,
-		"through_seq", throughSeq)
+		"summarize_through_seq", summarizeThroughSeq)
+}
+
+// buildTraceContext returns a fresh context carrying Langfuse trace options
+// derived from the request-scoped context values.
+//
+// It MUST seed the options on a clean context (context.Background), not on the
+// incoming ctx. This worker runs on the chat request's (detached) context,
+// which already carries the request's Langfuse trace state (langfuseStateKey,
+// written by the graph-run callback span). The Langfuse callback handler reuses
+// an existing trace state and silently ignores SetTrace options when one is
+// present — so seeding SetTrace on the request context would fold the summary
+// into the chat trace instead of creating a dedicated "conversation-summary"
+// trace. Request-scoped values (notebook_id, etc.) are read from ctx first and
+// carried in as trace metadata.
+func (w *summaryWorker) buildTraceContext(ctx context.Context, conversationID string) context.Context {
+	metadata := map[string]string{"conversation_id": conversationID}
+	if notebookID, ok := ctx.Value("notebook_id").(string); ok && notebookID != "" {
+		metadata["notebook_id"] = notebookID
+	}
+
+	opts := []langfusecallback.TraceOption{
+		langfusecallback.WithName("conversation-summary"),
+		langfusecallback.WithTags("summary"),
+		langfusecallback.WithMetadata(metadata),
+	}
+	if userID, ok := ctx.Value("user_id").(string); ok && userID != "" {
+		opts = append(opts, langfusecallback.WithUserID(userID))
+	}
+	if sessionID, ok := ctx.Value("session_id").(string); ok && sessionID != "" {
+		opts = append(opts, langfusecallback.WithSessionID(sessionID))
+	}
+
+	return langfusecallback.SetTrace(context.Background(), opts...)
 }

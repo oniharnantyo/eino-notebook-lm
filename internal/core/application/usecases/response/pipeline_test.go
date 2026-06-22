@@ -23,20 +23,10 @@ func (m *mockAgentStage) Execute(ctx context.Context, input *schema.Message, sou
 	return args.Get(0).(stages.GenerationOutput), args.Error(1)
 }
 
-type mockHistoryStage struct {
-	mock.Mock
-}
-
-func (m *mockHistoryStage) Execute(ctx context.Context, input stages.HistoryInput) (stages.HistoryOutput, error) {
-	args := m.Called(ctx, input)
-	return args.Get(0).(stages.HistoryOutput), args.Error(1)
-}
-
 func TestResponsePipeline_Execute_Success(t *testing.T) {
 	mockAgent := new(mockAgentStage)
-	mockHistory := new(mockHistoryStage)
 
-	pipeline := NewResponsePipeline(mockAgent, mockHistory)
+	pipeline := NewResponsePipeline(mockAgent)
 
 	ctx := context.Background()
 	notebookID := "nb1"
@@ -45,48 +35,27 @@ func TestResponsePipeline_Execute_Success(t *testing.T) {
 		Input:      "hello",
 	}
 
-	mockHistory.On("Execute", mock.Anything, mock.Anything).Return(stages.HistoryOutput{}, nil)
 	mockAgent.On("Execute", mock.Anything, mock.Anything, mock.Anything).Return(stages.GenerationOutput{
 		Stream: nil,
 	}, nil)
 
-	_, _, err := pipeline.Execute(ctx, req, "system", "model")
+	_, err := pipeline.Execute(ctx, req, "system", "model")
 
 	assert.NoError(t, err)
-	mockHistory.AssertExpectations(t)
 	mockAgent.AssertExpectations(t)
 }
 
-func TestResponsePipeline_Execute_HistoryFailure(t *testing.T) {
+func TestResponsePipeline_Execute_AgentFailure(t *testing.T) {
 	mockAgent := new(mockAgentStage)
-	mockHistory := new(mockHistoryStage)
 
-	pipeline := NewResponsePipeline(mockAgent, mockHistory)
+	pipeline := NewResponsePipeline(mockAgent)
 
 	ctx := context.Background()
 	req := &dtos.ResponseRequest{Input: "hello"}
 
-	mockHistory.On("Execute", mock.Anything, mock.Anything).Return(stages.HistoryOutput{}, errors.New("history error"))
-
-	_, _, err := pipeline.Execute(ctx, req, "system", "model")
-
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "history stage failed")
-}
-
-func TestResponsePipeline_Execute_GenerationFailure(t *testing.T) {
-	mockAgent := new(mockAgentStage)
-	mockHistory := new(mockHistoryStage)
-
-	pipeline := NewResponsePipeline(mockAgent, mockHistory)
-
-	ctx := context.Background()
-	req := &dtos.ResponseRequest{Input: "hello"}
-
-	mockHistory.On("Execute", mock.Anything, mock.Anything).Return(stages.HistoryOutput{}, nil)
 	mockAgent.On("Execute", mock.Anything, mock.Anything, mock.Anything).Return(stages.GenerationOutput{}, errors.New("agent error"))
 
-	_, _, err := pipeline.Execute(ctx, req, "system", "model")
+	_, err := pipeline.Execute(ctx, req, "system", "model")
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "agent stage failed")
@@ -94,9 +63,8 @@ func TestResponsePipeline_Execute_GenerationFailure(t *testing.T) {
 
 func TestResponsePipeline_Execute_InvalidSourceID(t *testing.T) {
 	mockAgent := new(mockAgentStage)
-	mockHistory := new(mockHistoryStage)
 
-	pipeline := NewResponsePipeline(mockAgent, mockHistory)
+	pipeline := NewResponsePipeline(mockAgent)
 
 	ctx := context.Background()
 	notebookID := "nb1"
@@ -106,9 +74,7 @@ func TestResponsePipeline_Execute_InvalidSourceID(t *testing.T) {
 		SourceIDs:  []string{"invalid-uuid"},
 	}
 
-	mockHistory.On("Execute", mock.Anything, mock.Anything).Return(stages.HistoryOutput{}, nil)
-
-	_, _, err := pipeline.Execute(ctx, req, "system", "model")
+	_, err := pipeline.Execute(ctx, req, "system", "model")
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid source ID")

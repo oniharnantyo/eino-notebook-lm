@@ -13,7 +13,6 @@ import (
 	agent "github.com/oniharnantyo/eino-notebook/internal/core/application/agent/retrieval"
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/dtos"
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/chat"
-	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/response/history"
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/response/stages"
 	"github.com/oniharnantyo/eino-notebook/internal/core/domain/repositories"
 	"github.com/oniharnantyo/eino-notebook/internal/interfaces/http/sse"
@@ -27,7 +26,6 @@ type responseUseCase struct {
 	embedder         embedding.Embedder
 	chatModel        model.BaseChatModel
 	defaultModel     string
-	historyManager   *history.HistoryManager
 	pipeline         *ResponsePipeline
 }
 
@@ -38,13 +36,10 @@ func NewResponseUseCase(
 	embedder embedding.Embedder,
 	chatModel model.ToolCallingChatModel,
 	defaultModel string,
-	historyConfig *history.HistoryConfig,
 	retrievalAgent *agent.RetrievalAgent,
 	knowledgeRepo repositories.KnowledgeRepository,
 ) chat.ResponseUseCase {
 	agentStage := stages.NewAgentStage(retrievalAgent, sourceRepo, knowledgeRepo)
-	historyManager := history.NewHistoryManager(historyConfig)
-	histStage := stages.NewHistoryStage(historyManager, conversationRepo)
 
 	return &responseUseCase{
 		notebookRepo:     notebookRepo,
@@ -53,8 +48,7 @@ func NewResponseUseCase(
 		embedder:         embedder,
 		chatModel:        chatModel,
 		defaultModel:     defaultModel,
-		historyManager:   historyManager,
-		pipeline:         NewResponsePipeline(agentStage, histStage),
+		pipeline:         NewResponsePipeline(agentStage),
 	}
 }
 
@@ -82,7 +76,7 @@ func (uc *responseUseCase) Stream(ctx context.Context, req *dtos.ResponseRequest
 
 	req.Stream = true
 	systemPrompt := "You are a helpful AI assistant."
-	out, _, err := uc.pipeline.Execute(ctx, req, systemPrompt, uc.defaultModel)
+	out, err := uc.pipeline.Execute(ctx, req, systemPrompt, uc.defaultModel)
 	if err != nil {
 		return nil, nil, err
 	}

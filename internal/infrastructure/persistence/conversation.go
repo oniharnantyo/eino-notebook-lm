@@ -35,17 +35,21 @@ func (r *PostgresConversationRepository) Save(ctx context.Context, conversation 
 
 	// Insert or update conversation
 	convQuery := `
-		INSERT INTO conversations (id, notebook_id, metadata, created_at)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO conversations (id, notebook_id, metadata, created_at, summary, summary_through_seq)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (id) DO UPDATE SET
 			notebook_id = EXCLUDED.notebook_id,
-			metadata = EXCLUDED.metadata
+			metadata = EXCLUDED.metadata,
+			summary = EXCLUDED.summary,
+			summary_through_seq = EXCLUDED.summary_through_seq
 	`
 	_, err = tx.Exec(ctx, convQuery,
 		conversation.ID,
 		conversation.NotebookID,
 		conversation.Metadata,
 		time.Unix(conversation.CreatedAt, 0),
+		conversation.Summary,
+		conversation.SummaryThroughSeq,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to save conversation: %w", err)
@@ -53,8 +57,8 @@ func (r *PostgresConversationRepository) Save(ctx context.Context, conversation 
 
 	// Insert messages
 	msgQuery := `
-		INSERT INTO messages (id, conversation_id, sequence_num, response_id, previous_response_id, messages, model, finish_reason, prompt_tokens, completion_tokens, total_tokens, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		INSERT INTO messages (id, conversation_id, sequence_num, response_id, previous_response_id, messages, question, answer, model, finish_reason, prompt_tokens, completion_tokens, total_tokens, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 	`
 	for _, msg := range messages {
 		msgContent, err := json.Marshal(msg.Messages)
@@ -69,6 +73,8 @@ func (r *PostgresConversationRepository) Save(ctx context.Context, conversation 
 			msg.ResponseID,
 			msg.PreviousResponseID,
 			msgContent,
+			msg.Question,
+			msg.Answer,
 			msg.Model,
 			msg.FinishReason,
 			msg.PromptTokens,
@@ -87,7 +93,7 @@ func (r *PostgresConversationRepository) Save(ctx context.Context, conversation 
 // GetMessages retrieves messages for a conversation with pagination and optional chronological order
 func (r *PostgresConversationRepository) GetMessages(ctx context.Context, conversationID string, limit int, beforeSequence *int, isConversationHistory *bool) ([]*entities.Message, error) {
 	innerQuery := `
-		SELECT id, conversation_id, sequence_num, response_id, previous_response_id, messages, model, finish_reason, prompt_tokens, completion_tokens, total_tokens, created_at
+		SELECT id, conversation_id, sequence_num, response_id, previous_response_id, messages, question, answer, model, finish_reason, prompt_tokens, completion_tokens, total_tokens, created_at
 		FROM messages
 		WHERE conversation_id = $1
 	`
@@ -104,7 +110,7 @@ func (r *PostgresConversationRepository) GetMessages(ctx context.Context, conver
 	query := innerQuery
 	if isConversationHistory != nil && *isConversationHistory {
 		query = fmt.Sprintf(`
-			SELECT id, conversation_id, sequence_num, response_id, previous_response_id, messages, model, finish_reason, prompt_tokens, completion_tokens, total_tokens, created_at
+			SELECT id, conversation_id, sequence_num, response_id, previous_response_id, messages, question, answer, model, finish_reason, prompt_tokens, completion_tokens, total_tokens, created_at
 			FROM (%s) sub
 			ORDER BY sequence_num ASC
 		`, innerQuery)
@@ -127,6 +133,8 @@ func (r *PostgresConversationRepository) GetMessages(ctx context.Context, conver
 			&msg.ResponseID,
 			&msg.PreviousResponseID,
 			&msgContent,
+			&msg.Question,
+			&msg.Answer,
 			&msg.Model,
 			&msg.FinishReason,
 			&msg.PromptTokens,
@@ -146,6 +154,58 @@ func (r *PostgresConversationRepository) GetMessages(ctx context.Context, conver
 	}
 
 	return messages, nil
+}
+
+// GetProjection retrieves a simplified projection (Question, Answer) for a conversation's history
+func (r *PostgresConversationRepository) GetProjection(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
+	query := `
+		SELECT sequence_num, question, answer
+		FROM messages
+		WHERE conversation_id = $1
+	`
+	args := []interface{}{conversationID}
+
+	if beforeSequence != nil {
+		query += fmt.Sprintf(" AND sequence_num < $%d", len(args)+1)
+		args = append(args, *beforeSequence)
+	}
+
+	if afterSequence != nil {
+		query += fmt.Sprintf(" AND sequence_num > $%d", len(args)+1)
+		args = append(args, *afterSequence)
+	}
+
+	query += " ORDER BY sequence_num DESC"
+	// limit <= 0 means no cap: return every matching row (used by the memory
+	// middleware to replay all turns after the summary without dropping any).
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT $%d", len(args)+1)
+		args = append(args, limit)
+	}
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query message projection: %w", err)
+	}
+	defer rows.Close()
+
+	var projections []*entities.MessageProjection
+	for rows.Next() {
+		var p entities.MessageProjection
+		var q, a *string
+		if err := rows.Scan(&p.SequenceNum, &q, &a); err != nil {
+			return nil, fmt.Errorf("failed to scan projection: %w", err)
+		}
+		if q != nil {
+			p.Question = *q
+		}
+		if a != nil {
+			p.Answer = *a
+		}
+		projections = append(projections, &p)
+	}
+
+	return projections, nil
 }
 
 // GetLatestConversationID retrieves the ID of the latest conversation for a notebook
@@ -171,7 +231,7 @@ func (r *PostgresConversationRepository) GetLatestConversationID(ctx context.Con
 // FindByID finds a conversation by its ID
 func (r *PostgresConversationRepository) FindByID(ctx context.Context, id string) (*entities.Conversation, error) {
 	query := `
-		SELECT id, notebook_id, metadata, created_at
+		SELECT id, notebook_id, metadata, created_at, summary, summary_through_seq
 		FROM conversations
 		WHERE id = $1
 	`
@@ -185,6 +245,8 @@ func (r *PostgresConversationRepository) FindByID(ctx context.Context, id string
 		&conversation.NotebookID,
 		&metadataJSON,
 		&createdAt,
+		&conversation.Summary,
+		&conversation.SummaryThroughSeq,
 	)
 
 	if err != nil {
@@ -207,7 +269,7 @@ func (r *PostgresConversationRepository) FindByID(ctx context.Context, id string
 func (r *PostgresConversationRepository) FindByResponseID(ctx context.Context, responseID string) (*entities.Conversation, error) {
 	// Note: This method needs adjustment to search by message.response_id
 	query := `
-		SELECT c.id, c.notebook_id, c.metadata, c.created_at
+		SELECT c.id, c.notebook_id, c.metadata, c.created_at, c.summary, c.summary_through_seq
 		FROM conversations c
 		JOIN messages m ON c.id = m.conversation_id
 		WHERE m.response_id = $1
@@ -223,6 +285,8 @@ func (r *PostgresConversationRepository) FindByResponseID(ctx context.Context, r
 		&conversation.NotebookID,
 		&metadataJSON,
 		&createdAt,
+		&conversation.Summary,
+		&conversation.SummaryThroughSeq,
 	)
 
 	if err != nil {
@@ -269,15 +333,29 @@ func (r *PostgresConversationRepository) Exists(ctx context.Context, responseID 
 	return exists, nil
 }
 
+// UpdateSummary updates the precomputed summary for a conversation
+func (r *PostgresConversationRepository) UpdateSummary(ctx context.Context, conversationID string, summary string, throughSeq int) error {
+	query := `
+		UPDATE conversations
+		SET summary = $1, summary_through_seq = $2
+		WHERE id = $3
+	`
+	_, err := r.pool.Exec(ctx, query, summary, throughSeq, conversationID)
+	if err != nil {
+		return fmt.Errorf("failed to update conversation summary: %w", err)
+	}
+	return nil
+}
+
 // List retrieves conversations with pagination and optional filters
 func (r *PostgresConversationRepository) List(ctx context.Context, filter repositories.ConversationFilter) ([]*entities.Conversation, int, error) {
-	query := `SELECT c.id, c.notebook_id, c.metadata, c.created_at FROM conversations c WHERE 1=1`
+	query := `SELECT c.id, c.notebook_id, c.metadata, c.created_at, c.summary, c.summary_through_seq FROM conversations c WHERE 1=1`
 	args := []interface{}{}
 	argIdx := 1
 
 	// If filtering by message attributes, we need a JOIN
 	if filter.Model != nil {
-		query = `SELECT DISTINCT c.id, c.notebook_id, c.metadata, c.created_at FROM conversations c JOIN messages m ON c.id = m.conversation_id WHERE 1=1`
+		query = `SELECT DISTINCT c.id, c.notebook_id, c.metadata, c.created_at, c.summary, c.summary_through_seq FROM conversations c JOIN messages m ON c.id = m.conversation_id WHERE 1=1`
 		if filter.Model != nil {
 			query += fmt.Sprintf(" AND m.model = $%d", argIdx)
 			args = append(args, *filter.Model)
@@ -331,7 +409,7 @@ func (r *PostgresConversationRepository) List(ctx context.Context, filter reposi
 		var conv entities.Conversation
 		var metadataJSON []byte
 		var createdAt time.Time
-		if err := rows.Scan(&conv.ID, &conv.NotebookID, &metadataJSON, &createdAt); err != nil {
+		if err := rows.Scan(&conv.ID, &conv.NotebookID, &metadataJSON, &createdAt, &conv.Summary, &conv.SummaryThroughSeq); err != nil {
 			return nil, 0, fmt.Errorf("failed to scan conversation: %w", err)
 		}
 		

@@ -30,7 +30,7 @@ import (
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/notebook"
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/pipeline"
 	responseusecase "github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/response"
-	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/response/history"
+	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/response/summary"
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/sentence"
 	"github.com/oniharnantyo/eino-notebook/internal/core/application/usecases/source"
 	"github.com/oniharnantyo/eino-notebook/internal/adk/middleware"
@@ -275,7 +275,32 @@ The server can be configured with custom host and port settings.`,
 			log.Info("initialized", "chat_model", cfg.Chat.Provider, "model", cfg.Chat.Model)
 		}
 
-		// Create response use case with history management configuration
+		// Initialize summarizer chat model if enabled
+		var summaryWorker summary.SummaryWorker
+		if cfg.Summary.Enabled {
+			summarizer, err := model.CreateToolCallingChatModel(ctx, &config.ChatConfig{
+				Provider:  cfg.Summary.Provider,
+				Model:     cfg.Summary.Model,
+				APIKey:    cfg.Summary.APIKey,
+				BaseURL:   cfg.Summary.BaseURL,
+				Timeout:   cfg.Summary.Timeout,
+				KeepAlive: 0,
+			})
+			if err != nil {
+				log.Warn("failed to initialize summarizer chat model", "error", err)
+			} else {
+				log.Info("initialized", "summarizer", cfg.Summary.Provider, "model", cfg.Summary.Model)
+
+				summaryWorker = summary.NewSummaryWorker(conversationRepo, summarizer, log, summary.SummaryWorkerConfig{
+					MinSeq:          cfg.Summary.MinSeq,
+					BatchSize:       cfg.Summary.BatchSize,
+					MaxOutputTokens: cfg.Summary.MaxOutputTokens,
+					KeepRecent:      cfg.Summary.KeepRecent,
+				})
+			}
+		}
+
+		// Create response use case
 		var responseUseCase chat.ResponseUseCase
 		if sentencesRetriever != nil && chatModel != nil && embedder != nil && knowledgesRetriever != nil && imagesRetriever != nil {
 			// Create static tools (reusable across requests)
@@ -288,20 +313,13 @@ The server can be configured with custom host and port settings.`,
 			log.Info("initialized", "agent", "RetrievalAgent", "static_tools", 3)
 
 			// Create conversation memory middleware
-			conversationMemoryMiddleware := middleware.NewConversationMemory(conversationRepo, log)
+			conversationMemoryMiddleware := middleware.NewConversationMemory(conversationRepo, log, cfg.Summary.KeepRecent, summaryWorker)
+
 			retrievalAgent.WithMiddlewares(conversationMemoryMiddleware)
 			log.Info("initialized", "middleware", "ConversationMemory")
 
-			// Configure conversation history management
-			historyConfig := &history.HistoryConfig{
-				Strategy:             history.HistoryStrategySlidingWindow,
-				MaxMessages:          10,   // Keep last 10 messages
-				MaxTokens:            4000, // Max ~4000 tokens for history
-				TokenEstimationRatio: 4,    // 1 token ≈ 4 chars
-				SummarizeThreshold:   5,    // Summarize messages older than 5 turns
-			}
-			responseUseCase = responseusecase.NewResponseUseCase(notebookRepo, conversationRepo, sourceRepo, embedder, chatModel, cfg.Chat.Model, historyConfig, retrievalAgent, knowledgeRepo)
-			log.Info("initialized", "usecase", "ResponseUseCase", "history_strategy", historyConfig.Strategy, "max_messages", historyConfig.MaxMessages)
+			responseUseCase = responseusecase.NewResponseUseCase(notebookRepo, conversationRepo, sourceRepo, embedder, chatModel, cfg.Chat.Model, retrievalAgent, knowledgeRepo)
+			log.Info("initialized", "usecase", "ResponseUseCase")
 		}
 
 		// Initialize Kreuzberg document parser with the provided detailed configuration

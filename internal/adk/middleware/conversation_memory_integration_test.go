@@ -123,6 +123,52 @@ func (m *integrationMockConversationRepository) GetMessages(ctx context.Context,
 	return result, nil
 }
 
+func (m *integrationMockConversationRepository) GetProjection(ctx context.Context, conversationID string, limit int, beforeSequence *int, afterSequence *int) ([]*entities.MessageProjection, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	msgs := m.messages[conversationID]
+
+	// Create a reversed copy to mimic Postgres ORDER BY sequence_num DESC
+	reversedMsgs := make([]*entities.Message, len(msgs))
+	for i, msg := range msgs {
+		reversedMsgs[len(msgs)-1-i] = msg
+	}
+
+	// Apply optional exclusive bounds to mimic the Postgres query, then limit.
+	var filtered []*entities.Message
+	for _, msg := range reversedMsgs {
+		if beforeSequence != nil && msg.SequenceNum >= *beforeSequence {
+			continue
+		}
+		if afterSequence != nil && msg.SequenceNum <= *afterSequence {
+			continue
+		}
+		filtered = append(filtered, msg)
+	}
+
+	// limit <= 0 means no cap (matches the Postgres impl); otherwise cap to limit.
+	result := filtered
+	if limit > 0 {
+		if limit > len(filtered) {
+			limit = len(filtered)
+		}
+		result = filtered[:limit]
+	}
+
+	// Convert entities.Message to entities.MessageProjection
+	projections := make([]*entities.MessageProjection, len(result))
+	for i, msg := range result {
+		projections[i] = &entities.MessageProjection{
+			SequenceNum: msg.SequenceNum,
+			Question:    msg.Question,
+			Answer:      msg.Answer,
+		}
+	}
+
+	return projections, nil
+}
+
 func (m *integrationMockConversationRepository) GetLatestConversationID(ctx context.Context, notebookID string) (string, error) {
 	return "", nil
 }
@@ -191,6 +237,16 @@ func (m *integrationMockConversationRepository) List(ctx context.Context, filter
 	return nil, 0, nil
 }
 
+func (m *integrationMockConversationRepository) UpdateSummary(ctx context.Context, conversationID string, summary string, throughSeq int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if conv, ok := m.conversations[conversationID]; ok {
+		conv.Summary = &summary
+		conv.SummaryThroughSeq = &throughSeq
+	}
+	return nil
+}
+
 func (s *ConversationMemoryIntegrationTestSuite) SetupTest() {
 	s.mockRepo = newIntegrationMockConversationRepository()
 	s.logger = logger.New(logger.LevelDebug, "text")
@@ -198,6 +254,8 @@ func (s *ConversationMemoryIntegrationTestSuite) SetupTest() {
 		conversationRepo: s.mockRepo,
 		logger:           s.logger,
 		saveTimeout:      10 * time.Second,
+		keepRecent:       3,
+		summaryWorker:    nil,
 	}
 	s.baseModel = &mockBaseChatModel{}
 }
@@ -228,6 +286,8 @@ func (s *ConversationMemoryIntegrationTestSuite) TestConversationLoadingWithThre
 		previousResponseID,
 		nil,
 		[]*entities.StoredMessage{{Role: "user", Content: "What is the capital of France?"}},
+		"What is the capital of France?",
+		"",
 		"gemini-pro",
 		"",
 		0, 0, 0,
@@ -239,6 +299,8 @@ func (s *ConversationMemoryIntegrationTestSuite) TestConversationLoadingWithThre
 		previousResponseID,
 		nil,
 		[]*entities.StoredMessage{{Role: "assistant", Content: "The capital of France is Paris."}},
+		"",
+		"The capital of France is Paris.",
 		"gemini-pro",
 		"stop",
 		10, 5, 15,
@@ -723,7 +785,7 @@ func TestIntegrationConversationLoadingWithDatabaseError(t *testing.T) {
 	repo := newIntegrationMockConversationRepository()
 	repo.findError = errors.New("database unavailable")
 	log := logger.New(logger.LevelDebug, "text")
-	middleware := NewConversationMemory(repo, log)
+	middleware := NewConversationMemory(repo, log, 3, nil)
 
 	ctx := context.Background()
 	ctx = context.WithValue(ctx, "previous_response_id", "some-id")

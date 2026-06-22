@@ -26,7 +26,6 @@ func NewRetrievalAgent(
 	}
 }
 
-// WithMiddlewares adds middlewares to the agent.
 func (a *RetrievalAgent) WithMiddlewares(middlewares ...adk.ChatModelAgentMiddleware) *RetrievalAgent {
 	a.middlewares = append(a.middlewares, middlewares...)
 	return a
