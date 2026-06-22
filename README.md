@@ -1,300 +1,219 @@
+<div align="center">
+
 # Eino Notebook
 
-A production-ready Golang CLI application and HTTP server implementing **Hexagonal Architecture** (Ports and Adapters) for managing notebook operations.
+An agentic RAG knowledge notebook built on [CloudWeGo Eino](https://github.com/cloudwego/eino).
+Turn documents into a queryable, source-grounded conversation partner with an OpenAI-compatible API.
 
-## Features
+![Go Version](https://img.shields.io/badge/Go-1.26-00ADD8?style=for-the-badge&logo=go&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-pgvector-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
+![GitHub stars](https://img.shields.io/github/stars/oniharnantyo/eino-notebook-lm?style=for-the-badge)
+![GitHub last commit](https://img.shields.io/github/last-commit/oniharnantyo/eino-notebook-lm?style=for-the-badge)
 
-- 🏗️ **Hexagonal Architecture** - Clean separation of concerns with Domain, Application, Interface, and Infrastructure layers
-- 🚀 Built with [Cobra](https://github.com/spf13/cobra) and [Viper](https://github.com/spf13/viper) for powerful CLI capabilities
-- ⚙️ Configuration management with `.env` file and environment variable support
-- 🌐 HTTP/REST API with [Gorilla Mux](https://github.com/gorilla/mux)
-- 📝 Multiple commands: serve, config, version
-- 🧪 Unit tests included
-- 🎯 Cross-platform support (Linux, macOS, Windows)
-- 📦 Ready for production deployment
+</div>
 
-## Architecture
+## What is this?
 
-This project follows **Hexagonal Architecture** principles:
+Eino Notebook is a Go service that lets you build a private, grounded chat assistant over your own documents. You create a **notebook**, upload documents into it (PDFs, images, multimodal content), and the service parses, chunks, embeds, and indexes them. You then query the notebook through an **OpenAI-compatible chat completions endpoint**, where an autonomous **retrieval agent** searches your sources (semantic, keyword, and image search) and reads the relevant chunks before answering.
 
-- **Domain Layer** - Business entities, value objects, repository interfaces
-- **Application Layer** - Use cases, DTOs, mappers
-- **Interface Layer** - HTTP handlers, middleware, routes
-- **Infrastructure Layer** - Repository implementations, config, logging
+Key capabilities:
 
-📖 **Documentation:**
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - Architecture overview
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) - Development guide with examples
+- **Document ingestion pipeline** — parse via [Kreuzberg](https://github.com/Crossnock/Kreuzberg) (OCR, markdown, table extraction), recursive chunking, then embedding.
+- **Hybrid retrieval** — semantic search over `pgvector`, keyword search, and image search, all exposed as agent tools.
+- **Agentic RAG** — a source-aware retrieval agent (built on Eino ADK) decides which tools to call per turn.
+- **Pluggable models** — independent chat and embedding providers: `gemini`, `openai`, `ollama`, and `llamacpp` (multimodal embeddings via `qwen3-vl`).
+- **Conversation memory with summarization** — long conversations stay coherent via a background summarization worker.
+- **Artifacts** — generate mindmaps from notebook contents.
+- **Observability** — LLM calls traced end-to-end through [Langfuse](https://langfuse.com).
 
-## Installation
+## How it works
 
-### From Source
+```mermaid
+graph LR
+    subgraph Ingestion["Ingestion pipeline"]
+        U[Upload document] --> K["POST /knowledges"]
+        K --> P[Kreuzberg parser / OCR]
+        P --> S[Recursive splitter]
+        S --> E[Embedder]
+        E --> PG[(pgvector index)]
+        P --> M[(MinIO / S3 storage)]
+    end
 
-```bash
-git clone https://github.com/oniharnantyo/eino-notebook.git
-cd eino-notebook
-make install
+    subgraph Retrieval["Retrieval & chat"]
+        Q["POST /chat/completions"] --> A[Retrieval Agent<br/>Eino ADK]
+        A -->|tools| PG
+        A -->|tools| M
+        A --> LLM[Chat model]
+        LLM --> R[Grounded response]
+    end
+
+    PG -.retrieves.-> A
+    LF[Langfuse] -.traces.-> E
+    LF -.traces.-> LLM
 ```
 
-### Using Make
+## Quick Start
+
+### Prerequisites
+
+- **Go** 1.26+
+- **PostgreSQL** with the [`pgvector`](https://github.com/pgvector/pgvector) extension
+- **MinIO** (or any S3-compatible store) — provided via `docker-compose.yml`
+- API keys for at least one chat provider and one embedding provider
+
+### Steps
 
 ```bash
-make build
+# 1. Clone
+git clone https://github.com/oniharnantyo/eino-notebook-lm.git
+cd eino-notebook-lm
+
+# 2. Configure
+cp .env.example .env
+# Edit .env — set DATABASE_*, chat (CHAT_*) and embedding (EMBEDDING_*) credentials
+
+# 3. Start object storage
+docker compose up -d            # launches MinIO on :9000 (console :9001)
+
+# 4. Prepare the database (with pgvector enabled), then run migrations
+make migrate-up                 # 39 migrations — schema, vector indexes, etc.
+
+# 5. Build and run
+make build && ./bin/eino-notebook serve
+# or, for live reload:  make dev   (requires air)
 ```
 
-The binary will be created at `bin/eino-notebook`.
+The server listens on `http://localhost:8080` by default. Check `/health` and `/ready`.
 
-## Usage
+## Configuration
 
-### Global Commands
+All configuration flows through environment variables (or a `.env` file), loaded by Viper. See [`.env.example`](.env.example) for the full reference. The chat and embedding stacks are **configured independently**:
 
-```bash
-# Show help
-eino-notebook --help
+| Concern | Variables | Supported providers |
+| --- | --- | --- |
+| Chat model | `CHAT_PROVIDER`, `CHAT_MODEL`, `CHAT_API_KEY`, `CHAT_BASE_URL` | `gemini`, `openai` |
+| Embedding model | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_DIMENSION` | `gemini`, `llamacpp` |
+| Summarization | `SUMMARY_PROVIDER`, `SUMMARY_MODEL`, `SUMMARY_*` | `gemini` |
+| Document parsing | `KREUZBERG_SERVICE_URL`, `KREUZBERG_*` | external Kreuzberg service |
+| Observability | `LANGFUSE_*` | Langfuse (opt-in) |
+| Storage | `S3_*` | MinIO / S3 |
 
-# Show version
-eino-notebook version
-
-# Use specific env file
-eino-notebook --env /path/to/.env <command>
-
-# Set log level
-eino-notebook --log-level debug <command>
-```
-
-### Commands
-
-#### serve - Start HTTP Server
-
-```bash
-# Start server with default settings (localhost:8080)
-eino-notebook serve
-
-# Start on custom port
-eino-notebook serve --port 9090
-
-# Start on custom host
-eino-notebook serve --host 0.0.0.0 --port 8080
-```
-
-#### config - Manage Configuration
-
-```bash
-# View current configuration
-eino-notebook config view
-
-# Initialize a new config file
-eino-notebook config init
-
-# Validate configuration
-eino-notebook config validate
-```
+Model factories live in `pkg/model/` (`chat_factory.go`, `embedding_factory.go`). Precedence (highest → lowest): CLI flags → environment variables → `.env` → defaults.
 
 ## HTTP API
 
-When you run `eino-notebook serve`, an HTTP server is started with the following endpoints:
+All routes are versioned under `/api/v1`. Notebooks are the top-level container; sources, knowledge, conversations, and artifacts are nested under them.
 
-### Health & Readiness
+### System
 
-```bash
+```text
 GET /health
 GET /ready
 ```
 
-### Notebooks API
+### Notebooks
 
-```bash
-# Create a notebook
-POST /api/v1/notebooks
-Content-Type: application/json
-
-{
-  "title": "My Notebook",
-  "description": "A test notebook",
-  "content": "Notebook content here",
-  "tags": ["test", "example"]
-}
-
-# List notebooks (with pagination and filtering)
-GET /api/v1/notebooks?page=1&limit=10&status=active&q=search
-
-# Get a notebook by ID
-GET /api/v1/notebooks/{id}
-
-# Update a notebook
-PUT /api/v1/notebooks/{id}
-Content-Type: application/json
-
-{
-  "title": "Updated Notebook",
-  "description": "Updated description",
-  "content": "Updated content",
-  "tags": ["updated"]
-}
-
-# Delete a notebook
-DELETE /api/v1/notebooks/{id}
-
-# Archive a notebook
-POST /api/v1/notebooks/{id}/archive
+```text
+POST   /api/v1/notebooks                # create a notebook
+GET    /api/v1/notebooks                # list notebooks
+GET    /api/v1/notebooks/{id}           # get one
+PUT    /api/v1/notebooks/{id}           # update
+DELETE /api/v1/notebooks/{id}           # delete
 ```
 
-## Configuration
+### Knowledge ingestion (asynchronous)
 
-Configuration is loaded from `.env` files in the following locations (in order):
-
-1. File specified via `--env` flag
-2. `./.env`
-3. `./configs/.env`
-4. `$HOME/.env`
-
-Environment variables can be used to override `.env` file values:
-
-- `SERVER_HOST` - Server host (default: localhost)
-- `SERVER_PORT` - Server port (default: 8080)
-- `LOG_LEVEL` - Log level (debug, info, warn, error)
-
-### Example .env File
-
-```bash
-# .env
-SERVER_HOST=localhost
-SERVER_PORT=8080
-LOG_LEVEL=info
+```text
+POST /api/v1/notebooks/{notebookId}/knowledges                     # ingest documents
+GET  /api/v1/notebooks/{notebookId}/knowledges/status/{sourceId}/stream   # SSE progress stream
+GET  /api/v1/notebooks/{notebookId}/sources                         # list indexed sources
+GET  /api/v1/notebooks/{notebookId}/sources/{id}
+DELETE /api/v1/notebooks/{notebookId}/sources/{id}
 ```
 
-### Configuration Priority (highest to lowest)
+### Chat & conversations
 
-1. Command-line flags (`--port 9090`)
-2. System environment variables
-3. `.env` file
-4. Default values
+```text
+POST /api/v1/notebooks/{notebookId}/conversations                          # (via chat endpoint)
+GET  /api/v1/notebooks/{notebookId}/conversations                          # list conversations
+GET  /api/v1/notebooks/{notebookId}/conversations/{conversationId}/messages
 
-## Development
-
-### Prerequisites
-
-- Go 1.23 or higher
-- Make (optional, for using Makefile)
-
-### Running in Development
-
-```bash
-# Run directly
-go run main.go serve
-
-# Or use make
-make run
+POST /api/v1/chat/completions    # OpenAI-compatible chat completions
+POST /v1/responses               # OpenAI Responses API
 ```
 
-### Building
+### Artifacts
 
-```bash
-# Build for current platform
-make build
-
-# Build for multiple platforms
-make build-all
-
-# Install to GOPATH/bin
-make install
+```text
+POST /api/v1/notebooks/{notebookId}/mindmap      # generate a mindmap
+GET  /api/v1/notebooks/{notebookId}/artifacts
+GET  /api/v1/notebooks/{notebookId}/artifacts/{id}
 ```
 
-### Testing
-
-```bash
-# Run tests
-make test
-
-# Run tests with coverage
-make test-coverage
-```
-
-### Linting and Formatting
-
-```bash
-# Format code
-make fmt
-
-# Run vet
-make vet
-
-# Run linter (requires golangci-lint)
-make lint
-```
+Routes are registered in [`internal/interfaces/http/routes/routes.go`](internal/interfaces/http/routes/routes.go). See the API docs for request/response shapes.
 
 ## Project Structure
 
-```
+```text
 .
-├── cmd/                            # CLI commands (Cobra)
-│   ├── root.go                    # Root command
-│   ├── serve.go                   # Server startup with dependency injection
-│   ├── config.go                  # Config management
-│   └── version.go                 # Version info
+├── cmd/                          # Cobra CLI (root, serve, config, version)
 ├── internal/
-│   ├── core/
-│   │   ├── domain/                # Domain Layer
-│   │   │   ├── entities/          # Business entities
-│   │   │   ├── valueobjects/      # Value objects
-│   │   │   ├── errors/            # Domain errors
-│   │   │   └── repositories/      # Repository interfaces (ports)
-│   │   └── application/           # Application Layer
-│   │       ├── usecases/          # Use cases
-│   │       ├── dtos/              # Data Transfer Objects
-│   │       └── mappers/           # Entity <-> DTO mappers
-│   ├── infrastructure/            # Infrastructure Layer
-│   │   ├── config/               # Configuration
-│   │   ├── persistence/          # Repository implementations
-│   │   └── logging/              # Logging
-│   └── interfaces/               # Interface Layer
-│       └── http/
-│           ├── handlers/          # HTTP handlers
-│           ├── middleware/        # Middleware
-│           └── routes/            # Routes
-├── pkg/                           # Public packages
-│   ├── logger/                    # Logger
-│   ├── uuid/                      # UUID type
-│   ├── validator/                 # Validator
-│   └── errors/                    # Error types
-├── test/
-│   ├── unit/                      # Unit tests
-│   ├── integration/               # Integration tests
-│   └── e2e/                       # E2E tests
-├── docs/
-│   └── ARCHITECTURE.md            # Architecture documentation
-├── .env                           # Environment configuration
-├── .env.example                   # Example configuration
-├── main.go                        # Entry point
-├── Makefile                       # Build automation
-├── go.mod                         # Go module definition
-└── README.md                      # This file
+│   ├── adk/                      # Eino ADK integration
+│   │   └── middleware/           # conversation memory middleware
+│   ├── core/                     # Clean Architecture core
+│   │   ├── domain/               # entities, valueobjects, events, errors,
+│   │   │                         #   repositories (ports), services
+│   │   └── application/          # usecases, dtos, mappers, ports, agent
+│   ├── infrastructure/           # adapters: config, persistence, storage,
+│   │                             #   cache, external, messaging
+│   ├── interfaces/               # delivery: http (handlers, routes, sse,
+│   │                             #   middleware), grpc
+│   └── mocks/                    # generated test doubles
+├── pkg/                          # reusable packages
+│   ├── embedding/                # embedding adapters (llamacpp, templates)
+│   ├── indexer/pgvector/         # vector indexing
+│   ├── retriever/pgvector/       # retrieval primitives
+│   ├── model/                    # chat & embedding factories
+│   ├── parser/kreuzberg/         # document parsing
+│   ├── imageutil/  sentencex/  uuid/  logger/  validator/  description/
+├── docs/                         # architecture & API documentation
+├── migrations/                   # SQL migrations (Postgres)
+├── openspec/                     # API specifications
+├── scripts/                      # maintenance scripts
+├── main.go                       # entry point
+├── Makefile                      # build, test, migrate targets
+├── docker-compose.yml            # MinIO
+└── .env.example                  # configuration reference
 ```
 
-## Adding New Commands
-
-Use cobra-cli to add new commands:
+## Development
 
 ```bash
-cobra-cli add <command-name>
+make build              # compile → bin/eino-notebook
+make run                # run the server
+make dev                # hot reload (requires air)
+make test               # run the test suite
+make test-coverage      # tests + coverage report
+make lint               # golangci-lint
+make fmt                # gofmt the tree
+make vet                # go vet
 ```
 
-Example:
+Tests live alongside source (standard Go `_test.go` convention); mocks are generated via `.mockery.yaml`.
 
-```bash
-cobra-cli add migrate
-```
+## Documentation
 
-This creates a new command file in `cmd/` that you can customize.
-
-## Version Information
-
-Version information is embedded at build time using ldflags:
-
-```bash
-go build -ldflags "-X main.Version=1.0.0 -X main.Commit=abc123 -X main.BuildDate=2025-01-01T00:00:00Z"
-```
+| Resource | Description |
+| --- | --- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architecture overview & layering |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Development guide and examples |
+| [docs/API_CONVERSATIONS.md](docs/API_CONVERSATIONS.md) | Conversation & chat API |
+| [docs/API_KNOWLEDGE_CREATION.md](docs/API_KNOWLEDGE_CREATION.md) | Knowledge ingestion API |
+| [docs/LANGFUSE.md](docs/LANGFUSE.md) | Tracing & observability setup |
+| [docs/database_erd.txt](docs/database_erd.txt) | Database schema (ERD) |
+| [docs/plans/](docs/plans/) | Design notes (hybrid search, multimodal ingestion, etc.) |
+| [CLAUDE.md](CLAUDE.md) | Guidance for AI-assisted development |
 
 ## License
 
-[Your License Here]
+No license has been declared yet — the `LICENSE` file is empty, so the project defaults to **all rights reserved**. If you intend to allow reuse or contribution, add a `LICENSE` (e.g. MIT or Apache-2.0) and update this section.
